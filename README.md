@@ -155,17 +155,19 @@ agy-c
   * `--pids-limit=500` — лимит количества процессов (защита от fork-бомб)
   * `-v agy-gemini-data:/root/.gemini:Z` — именованный том для токенов авторизации Google Gemini
   * `-v agy-config-data:/root/.config/antigravity:Z` — именованный том для настроек Antigravity
+  * `-v agy-cache-data:/agy/cache:Z` — постоянный кэш автообновлений `ag-bypass` и бинарника `agy` между запусками `--rm`
   * `-v "${PWD}:/workspace:Z"` — монтирование текущего каталога проекта в `/workspace` (флаг `:Z` для SELinux)
   * `-w /workspace` — установка рабочей директории внутри контейнера
 * **Окружение контейнера (`Dockerfile` и `src/container-config.sh`):**
   * Базовый образ: Debian Trixie (`debian:trixie`)
   * `ENV PATH="/root/.local/bin:${PATH}"`
-  * Установленные пакеты: `ca-certificates`, `curl`, `sudo`, `procps`, `git`, `python3`, `nodejs`
+  * Установленные пакеты: `ca-certificates`, `curl`, `sudo`, `procps`, `git`, `python3`, `nodejs`, `xclip`
   * Предустановленный CLI: `Google Antigravity CLI` (устанавливается через скрипт `https://antigravity.google/cli/install.sh`)
 * **Точка входа (`entrypoint.sh`):**
-  * Патчит `core/hosts.py` в модуле `ag-bypass` (замена `os.replace` на `shutil.copyfile` для обхода ошибки монтирования `Device or resource busy`)
-  * Запускает `./ag on`
-  * Переходит в `/workspace` и выполняет переданную команду (`exec "$@"`)
+  * Проверяет наличие новой версии `ag-bypass` на GitHub Releases и автоматически обновляет модуль (поверх базовой версии `v1.0.6` с поддержкой DoT/DoH)
+  * Активирует обход (`./ag on`)
+  * Запускает `agy update` для автообновления `Antigravity CLI` внутри контейнера (кэширует новую версию в `agy-cache-data` и при изменении бинарника повторно выполняет `./ag on`)
+  * Подгружает `CLOUD_CODE_URL` из `/etc/profile.d/antigravity.sh`, переходит в `/workspace` и выполняет переданную команду (`exec "$@"`)
 
 ---
 

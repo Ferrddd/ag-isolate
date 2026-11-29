@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Версия / Tag (например, v1.0.0-rc.1)'
+        required: true
+        type: string
+        default: 'v1.0.0-rc.1'
+      draft:
+        description: 'Создать как черновик (Draft)'
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Пре-релиз (Pre-release)'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify Scripts & Submodule Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Check shell scripts syntax
+        run: |
+          bash -n install.sh entrypoint.sh src/agy-c src/container-config.sh
+
+      - name: Run ag-bypass unit tests
+        run: |
+          cd ag-bypass
+          python3 -m unittest discover -s tests
+
+  build-and-release:
+    name: Build & Publish Release
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Determine tag and prerelease flag
+        id: vars
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag_name }}"
+            IS_PRE="${{ github.event.inputs.prerelease }}"
+          else
+            TAG="${{ github.ref_name }}"
+            if [[ "$TAG" == *-* ]]; then
+              IS_PRE="true"
+            else
+              IS_PRE="false"
+            fi
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+
+      - name: Package release archive with ag-bypass submodule
+        run: |
+          mkdir -p dist staging
+          cp -a Dockerfile entrypoint.sh install.sh README.md .gitmodules staging/
+          cp -a src staging/
+          cp -a ag-bypass staging/
+          rm -rf staging/ag-bypass/.git staging/ag-bypass/dist staging/ag-bypass/__pycache__ staging/ag-bypass/*/__pycache__
+          tar -czf dist/ag-isolate.tar.gz -C staging .
+          (cd dist && sha256sum ag-isolate.tar.gz > SHA256SUMS.txt)
+          rm -rf staging
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.vars.outputs.tag }}
+          name: Release ${{ steps.vars.outputs.tag }}
+          draft: ${{ github.event.inputs.draft || false }}
+          prerelease: ${{ steps.vars.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            dist/ag-isolate.tar.gz
+            dist/SHA256SUMS.txt
+          body: |
+            ## Установка из архива
+
+            Архив `ag-isolate.tar.gz` уже включает сабмодуль `ag-bypass` (`v1.0.6` с поддержкой DoT/DoH).
+
+            ```bash
+            mkdir -p ag-isolate && tar -xzf ag-isolate.tar.gz -C ag-isolate
+            cd ag-isolate
+            chmod +x install.sh entrypoint.sh
+            ./install.sh
+            ```
+
+            Либо через `git clone --recurse-submodules`.

@@ -1,9 +1,12 @@
 #!/bin/bash
 set -e
 
-git submodule update --init --recursive
+if [ -d ".git" ]; then
+    git submodule sync --recursive
+    git submodule update --init --recursive
+fi
 
-if ! command -v podman >> /dev/null; then
+if ! command -v podman >>/dev/null; then
     read -r -p "podman не установлен. Установить? [Y/n]" answer
     case "${answer:-Y}" in
     [Nn]*)
@@ -18,16 +21,16 @@ if ! command -v podman >> /dev/null; then
         ;;
     esac
 
-    if command -v apt >> /dev/null; then
+    if command -v apt >>/dev/null; then
         sudo apt update
         sudo apt install podman -y
-    
-    elif command -v brew >> /dev/null; then
+
+    elif command -v brew >>/dev/null; then
         brew install podman
-    
-    elif command -v pacman >> /dev/null; then
+
+    elif command -v pacman >>/dev/null; then
         sudo pacman -S podman --noconfirm
-    
+
     else
         echo "Podman не установлен, пакетные менеджеры не найдены"
         echo "Установите Podman"
@@ -42,9 +45,10 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     podman machine start || true
 fi
 
-podman build -t agy-box -f Dockerfile .
+AG_BYPASS_VER="$(git -C ag-bypass describe --tags --exact-match 2>/dev/null || echo "v1.0.6")"
+podman build --build-arg "AG_BYPASS_VERSION=${AG_BYPASS_VER}" -t agy-box -f Dockerfile .
 
 mkdir -p ~/.local/bin
-cat src/agy-c > ~/.local/bin/agy-c
+cat src/agy-c >~/.local/bin/agy-c
 
 chmod +x ~/.local/bin/agy-c
