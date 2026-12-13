@@ -82,6 +82,50 @@ jobs:
           (cd dist && sha256sum ag-isolate.tar.gz > SHA256SUMS.txt)
           rm -rf staging
 
+      - name: Prepare release notes from CHANGELOG.md
+        id: notes
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          tag = os.environ["TAG"].strip()
+          tag_nov = tag[1:] if tag.startswith("v") else tag
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8") if Path("CHANGELOG.md").is_file() else ""
+
+          section = ""
+          if changelog:
+              pat = re.compile(
+                  rf"^## \[(?:{re.escape(tag)}|{re.escape(tag_nov)})\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              m = pat.search(changelog)
+              if m:
+                  section = m.group(1).strip()
+
+          install_block = (
+              "## Установка из архива\n\n"
+              "Архив `ag-isolate.tar.gz` уже включает сабмодуль `ag-bypass`.\n\n"
+              "```bash\n"
+              "mkdir -p ag-isolate && tar -xzf ag-isolate.tar.gz -C ag-isolate\n"
+              "cd ag-isolate\n"
+              "chmod +x install.sh\n"
+              "./install.sh\n"
+              "```\n\n"
+              "Либо через `git clone --recurse-submodules`."
+          )
+
+          body = f"{section}\n\n---\n\n{install_block}\n" if section else f"{install_block}\n"
+          Path("dist/RELEASE_BODY.md").write_text(body, encoding="utf-8")
+
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as f:
+                  f.write(f"has_changelog={'true' if section else 'false'}\n")
+          PY
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -89,20 +133,8 @@ jobs:
           name: Release ${{ steps.vars.outputs.tag }}
           draft: ${{ github.event.inputs.draft || false }}
           prerelease: ${{ steps.vars.outputs.prerelease == 'true' }}
-          generate_release_notes: true
+          generate_release_notes: ${{ steps.notes.outputs.has_changelog != 'true' }}
+          body_path: dist/RELEASE_BODY.md
           files: |
             dist/ag-isolate.tar.gz
             dist/SHA256SUMS.txt
-          body: |
-            ## Установка из архива
-
-            Архив `ag-isolate.tar.gz` уже включает сабмодуль `ag-bypass` (`v1.0.6` с поддержкой DoT/DoH).
-
-            ```bash
-            mkdir -p ag-isolate && tar -xzf ag-isolate.tar.gz -C ag-isolate
-            cd ag-isolate
-            chmod +x install.sh entrypoint.sh
-            ./install.sh
-            ```
-
-            Либо через `git clone --recurse-submodules`.
