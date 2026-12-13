@@ -1,0 +1,15 @@
+.git
+.gitignore
+.gitmodules
+README.md
+CHANGELOG.md
+install.sh
+src/agy-c
+ag-bypass/.git
+ag-bypass/tests
+ag-bypass/scripts
+ag-bypass/systemd
+ag-bypass/*.bat
+ag-bypass/install.sh
+ag-bypass/uninstall.sh
+ag-bypass/README.md

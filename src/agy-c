@@ -1,25 +1,437 @@
 #!/bin/bash
-set -e
-IMAGE_NAME="agy-box"
-ALLOWED_DIR="^$HOME/[^./]"
+set -euo pipefail
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ag-isolate"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ag-isolate"
+AGY_AGENT_HOME="${DATA_DIR}/home"
+
+load_settings_conf() {
+    local conf_file="$1" line key val
+    [ -f "$conf_file" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [ -n "$line" ] || continue
+        [[ "$line" == *=* ]] || continue
+        key="${line%%=*}"
+        val="${line#*=}"
+        key="${key//[[:space:]]/}"
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        if [[ "$val" == \"*\" && "${#val}" -ge 2 ]]; then
+            val="${val#\"}"
+            val="${val%\"}"
+        elif [[ "$val" == \'*\' && "${#val}" -ge 2 ]]; then
+            val="${val#\'}"
+            val="${val%\'}"
+        fi
+        case "$key" in
+            AGY_IMAGE|AGY_MEMORY|AGY_CPUS|AGY_PIDS_LIMIT|AGY_UPDATE_TTL)
+                if [ -z "${!key:-}" ]; then
+                    printf -v "$key" '%s' "$val"
+                fi
+                ;;
+        esac
+    done < "$conf_file"
+}
+
+load_settings_conf "${CONFIG_DIR}/settings.conf"
+
+IMAGE_NAME="${AGY_IMAGE:-agy-box}"
+MEMORY_LIMIT="${AGY_MEMORY:-8g}"
+CPU_LIMIT="${AGY_CPUS:-4}"
+PIDS_LIMIT="${AGY_PIDS_LIMIT:-500}"
+UPDATE_TTL="${AGY_UPDATE_TTL:-21600}"
+
+usage() {
+    cat <<'EOF'
+Использование: agy-c [ОПЦИИ] [--] [КОМАНДА [АРГУМЕНТЫ...]]
+
+Запускает Google Antigravity CLI в постоянном изолированном контейнере Podman,
+привязанном к текущей рабочей директории. Установленные пакеты сохраняются
+между сессиями, а ссылки на файлы и артефакты кликабельны из терминала хоста.
+
+Опции:
+  -p, --port SPEC   Одноразовый проброс порта на текущий запуск (можно несколько раз).
+                    Примеры: -p 3000, -p 8080:3000 (по умолчанию бинд на 127.0.0.1)
+  --setup-ssh       Сгенерировать изолированный SSH-ключ агента и выйти
+  --reset           Пересоздать контейнер текущей директории с чистого образа
+  --update          Принудительно проверить обновления ag-bypass и Antigravity CLI
+  --remove          Удалить сохранённый контейнер текущей директории и выйти
+  --list            Показать все сохранённые контейнеры ag-isolate
+  --prune           Удалить все остановленные контейнеры ag-isolate и выйти
+  -h, --help        Показать эту справку
+
+Конфигурация на хосте:
+  ~/.config/ag-isolate/ag-bypass.json   Список SNI-узлов и DNS/DoH/DoT серверов
+  ~/.config/ag-isolate/settings.conf    Лимиты ресурсов по умолчанию (RAM/CPU/PIDs)
+  ~/.config/ag-isolate/ssh/id_ed25519   Изолированный SSH-ключ агента
+
+Примеры:
+  agy-c                       Запуск агента Antigravity в текущей папке
+  agy-c -p 3000 -p 8000:8000  Запуск с пробросом портов 3000 и 8080->8000 на этот сеанс
+  agy-c bash                  Открыть оболочку bash в контейнере проекта
+  agy-c --reset               Пересоздать контейнер проекта с чистого образа
+EOF
+}
+
+hash_path() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s' "$1" | sha256sum | cut -c1-8
+    elif command -v shasum >/dev/null 2>&1; then
+        printf '%s' "$1" | shasum -a 256 | cut -c1-8
+    else
+        printf '%s' "$1" | cksum | awk '{printf "%08x", $1}' | cut -c1-8
+    fi
+}
+
+make_container_name() {
+    local dir="$1" slug
+    slug="$(basename "$dir" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -E 's/[^a-z0-9_.-]+/-/g; s/^[._-]+//; s/[._-]+$//' | cut -c1-28 | LC_ALL=C sed -E 's/[._-]+$//')"
+    [ -n "$slug" ] || slug="workspace"
+    printf 'agy-%s-%s' "$slug" "$(hash_path "$dir")"
+}
+
+is_safe_dir() {
+    local dir="$1" home="$2" rel first
+    [[ "$dir" == "${home}/"* ]] || return 1
+    rel="${dir#"${home}/"}"
+    first="${rel%%/*}"
+    [[ -n "$first" && "$first" != .* ]]
+}
+
+resolve_container_workdir() {
+    local dir="$1"
+    case "$dir" in
+        /|/agy|/agy/*|/bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/lib|/lib/*|/lib64|/lib64/*|/proc|/proc/*|/root|/root/*|/run|/run/*|/sbin|/sbin/*|/sys|/sys/*|/tmp|/usr|/usr/*|/var|/var/cache*|/var/lib*|/var/log*|/var/run*|/var/spool*|/var/tmp*)
+            printf '/workspace'
+            ;;
+        *)
+            printf '%s' "$dir"
+            ;;
+    esac
+}
+
+valid_port_num() {
+    [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+normalize_port_spec() {
+    local raw="$1" body proto="" hp cp ip
+    if [[ "$raw" == */tcp ]]; then
+        body="${raw%/tcp}"
+        proto="/tcp"
+    elif [[ "$raw" == */udp ]]; then
+        body="${raw%/udp}"
+        proto="/udp"
+    else
+        body="$raw"
+    fi
+
+    if [[ "$body" =~ ^[0-9]+$ ]]; then
+        valid_port_num "$body" || return 1
+        printf '127.0.0.1:%s:%s%s' "$body" "$body" "$proto"
+        return 0
+    elif [[ "$body" =~ ^([0-9]+):([0-9]+)$ ]]; then
+        hp="${BASH_REMATCH[1]}"
+        cp="${BASH_REMATCH[2]}"
+        valid_port_num "$hp" && valid_port_num "$cp" || return 1
+        printf '127.0.0.1:%s:%s%s' "$hp" "$cp" "$proto"
+        return 0
+    elif [[ "$body" =~ ^(\[[0-9a-fA-F:]+\]|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):([0-9]+):([0-9]+)$ ]]; then
+        ip="${BASH_REMATCH[1]}"
+        hp="${BASH_REMATCH[2]}"
+        cp="${BASH_REMATCH[3]}"
+        valid_port_num "$hp" && valid_port_num "$cp" || return 1
+        printf '%s:%s:%s%s' "$ip" "$hp" "$cp" "$proto"
+        return 0
+    fi
+    return 1
+}
+
+join_by_comma() {
+    local IFS=','
+    printf '%s' "$*"
+}
+
+ensure_host_dirs() {
+    mkdir -p "${CONFIG_DIR}/ssh" "${AGY_AGENT_HOME}/.gemini" "${AGY_AGENT_HOME}/.config/antigravity"
+    chmod 700 "$CONFIG_DIR" "${CONFIG_DIR}/ssh" "$DATA_DIR" "$AGY_AGENT_HOME" 2>/dev/null || true
+}
+
+remove_container_and_snapshot() {
+    local cname="$1" base_id="${2:-}"
+    [ -n "$base_id" ] || base_id="$(podman image inspect --format '{{.Id}}' "$IMAGE_NAME" 2>/dev/null || true)"
+    local meta c_img c_base
+    meta="$(podman container inspect --format '{{.Image}}|{{index .Config.Labels "ag-isolate.base_image"}}' "$cname" 2>/dev/null || printf '|')"
+    IFS='|' read -r c_img c_base <<< "$meta"
+    podman rm -f "$cname" >/dev/null
+    if [ -n "$c_img" ] && [ "$c_img" != "$base_id" ] && [ "$c_img" != "$c_base" ]; then
+        podman rmi "$c_img" >/dev/null 2>&1 || true
+    fi
+}
+
+run_ssh_setup() {
+    ensure_host_dirs
+    if ! command -v ssh-keygen >/dev/null 2>&1; then
+        echo "[!] Утилита ssh-keygen не найдена на хосте. Установите openssh-client." >&2
+        return 1
+    fi
+
+    local key_path="${CONFIG_DIR}/ssh/id_ed25519"
+    if [ -f "$key_path" ]; then
+        local ow_ans=""
+        if ! read -r -p "Ключ агента уже существует (${key_path}). Пересоздать его? [y/N] " ow_ans; then
+            echo ""
+            return 0
+        fi
+        case "${ow_ans:-N}" in
+            [Yy]*) rm -f "$key_path" "${key_path}.pub" ;;
+            *)
+                echo "[i] Существующий ключ сохранён. Публичный ключ:"
+                [ -f "${key_path}.pub" ] && cat "${key_path}.pub"
+                return 0
+                ;;
+        esac
+    fi
+
+    (
+        umask 077
+        ssh-keygen -q -t ed25519 -N "" -C "ag-isolate-agent" -f "$key_path"
+    )
+    chmod 600 "$key_path"
+    chmod 644 "${key_path}.pub"
+
+    echo ""
+    echo "Настройка автора коммитов (git commit) для агента (нажмите Enter, чтобы пропустить):"
+    local git_name="" git_email=""
+    read -r -p "  Имя автора (user.name): " git_name || true
+    read -r -p "  Email автора (user.email): " git_email || true
+    git_name="$(printf '%s' "$git_name" | tr -d '\r\n\"\\')"
+    git_email="$(printf '%s' "$git_email" | tr -d '\r\n\"\\')"
+
+    if [ -n "$git_name" ] || [ -n "$git_email" ]; then
+        (
+            umask 077
+            {
+                printf '[user]\n'
+                [ -n "$git_name" ] && printf '\tname = "%s"\n' "$git_name"
+                [ -n "$git_email" ] && printf '\temail = "%s"\n' "$git_email"
+            } > "${CONFIG_DIR}/gitconfig"
+        )
+        chmod 600 "${CONFIG_DIR}/gitconfig"
+        echo "[✓] Конфигурация автора Git сохранена в ${CONFIG_DIR}/gitconfig"
+    fi
+
+    echo ""
+    echo "======================================================================"
+    echo "[✓] Изолированный SSH-ключ агента успешно создан!"
+    echo "Добавьте этот ПУБЛИЧНЫЙ ключ в GitHub:"
+    echo "  • Аккаунт:     https://github.com/settings/ssh/new"
+    echo "  • Репозиторий: Settings -> Deploy keys -> Add deploy key"
+    echo ""
+    cat "${key_path}.pub"
+    echo "======================================================================"
+}
+
+maybe_prompt_agent_ssh() {
+    [ -t 0 ] && [ -t 1 ] || return 0
+    [ ! -f "${CONFIG_DIR}/ssh/id_ed25519" ] || return 0
+    [ ! -f "${CONFIG_DIR}/.no_ssh_prompt" ] || return 0
+
+    echo ""
+    echo "У агента ещё нет отдельного изолированного SSH-ключа для работы с GitHub."
+    echo "(Ваш личный каталог ~/.ssh в контейнер не пробрасывается и не читается.)"
+    echo "  [1/y] Да, сгенерировать ключ для агента"
+    echo "  [2/n] Не сейчас (по умолчанию)"
+    echo "  [3]   Больше не предлагать"
+    local ssh_ans=""
+    if ! read -r -p "Ваш выбор [1/2/3]: " ssh_ans; then
+        echo ""
+        return 0
+    fi
+    case "${ssh_ans:-2}" in
+        1|[Yy]*|[Дд]*)
+            if run_ssh_setup; then
+                read -r -p "Нажмите Enter после копирования публичного ключа для запуска Antigravity..." _ || true
+            fi
+            ;;
+        3|never|NEVER)
+            touch "${CONFIG_DIR}/.no_ssh_prompt"
+            echo "[i] Предложение отключено (создать ключ позже вручную: agy-c --setup-ssh)."
+            ;;
+        *)
+            ;;
+    esac
+}
+
+RESET_CONTAINER=0
+FORCE_UPDATE=0
+ACTION="run"
+RAW_PORTS=()
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -p|--port)
+            if [ "$#" -lt 2 ]; then
+                echo "[!] Опция $1 требует аргумент порта (например: -p 3000 или -p 8080:3000)" >&2
+                exit 1
+            fi
+            RAW_PORTS+=("$2")
+            shift 2
+            ;;
+        --port=*)
+            RAW_PORTS+=("${1#*=}")
+            shift
+            ;;
+        -p[0-9]*|-p\[*)
+            RAW_PORTS+=("${1#-p}")
+            shift
+            ;;
+        --setup-ssh)
+            ACTION="setup-ssh"
+            shift
+            ;;
+        --reset)
+            RESET_CONTAINER=1
+            shift
+            ;;
+        --update)
+            FORCE_UPDATE=1
+            shift
+            ;;
+        --remove)
+            ACTION="remove"
+            shift
+            ;;
+        --list)
+            ACTION="list"
+            shift
+            ;;
+        --prune)
+            ACTION="prune"
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            echo "[!] Неизвестная опция: $1 (используйте 'agy-c --help' или 'agy-c agy $1')" >&2
+            exit 1
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [ "$ACTION" = "setup-ssh" ]; then
+    run_ssh_setup
+    exit 0
+fi
+
+PORT_SPECS=()
+DESIRED_PORTS_LABEL=""
+if [ "${#RAW_PORTS[@]}" -gt 0 ]; then
+    NORM_PORTS=()
+    for rp in "${RAW_PORTS[@]}"; do
+        if ! norm_p="$(normalize_port_spec "$rp")"; then
+            echo "[!] Некорректный формат порта: '${rp}' (примеры: -p 3000, -p 8080:3000, -p 127.0.0.1:8080:3000)" >&2
+            exit 1
+        fi
+        NORM_PORTS+=("$norm_p")
+    done
+    while IFS= read -r sp; do
+        [ -n "$sp" ] && PORT_SPECS+=("$sp")
+    done < <(printf '%s\n' "${NORM_PORTS[@]}" | LC_ALL=C sort -u)
+    DESIRED_PORTS_LABEL="$(join_by_comma "${PORT_SPECS[@]}")"
+fi
+
+if ! command -v podman >/dev/null 2>&1; then
+    echo "[!] Podman не найден. Запустите ./install.sh или установите podman." >&2
+    exit 1
+fi
+
+WORK_DIR="$(pwd -P)"
+if [[ "$WORK_DIR" == *:* ]]; then
+    echo "[!] Путь директории содержит символ ':' (${WORK_DIR}), несовместимый с синтаксисом томов Podman." >&2
+    exit 1
+fi
+HOME_REAL="$(cd "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")"
+CONTAINER_NAME="$(make_container_name "$WORK_DIR")"
+CONTAINER_WORK_DIR="$(resolve_container_workdir "$WORK_DIR")"
+
+case "$ACTION" in
+    list)
+        rows="$(podman ps -a \
+            --filter "label=ag-isolate.managed=true" \
+            --format '{{.Names}}|{{.Status}}|{{index .Labels "ag-isolate.ports"}}|{{index .Labels "ag-isolate.workspace"}}' 2>/dev/null || true)"
+        if [ -z "$rows" ]; then
+            echo "[i] Сохранённых контейнеров ag-isolate нет."
+        else
+            printf '%-32s %-22s %-24s %s\n' "КОНТЕЙНЕР" "СТАТУС" "ПОРТЫ" "ДИРЕКТОРИЯ"
+            while IFS='|' read -r r_name r_stat r_ports r_ws; do
+                [ -n "$r_name" ] || continue
+                printf '%-32s %-22s %-24s %s\n' "$r_name" "$r_stat" "${r_ports:--}" "${r_ws:--}"
+            done <<< "$rows"
+        fi
+        exit 0
+        ;;
+    remove)
+        if podman container exists "$CONTAINER_NAME" 2>/dev/null; then
+            remove_container_and_snapshot "$CONTAINER_NAME"
+            echo "[✓] Контейнер ${CONTAINER_NAME} (${WORK_DIR}) удалён."
+        else
+            echo "[i] Контейнер для ${WORK_DIR} (${CONTAINER_NAME}) не найден."
+        fi
+        exit 0
+        ;;
+    prune)
+        base_id="$(podman image inspect --format '{{.Id}}' "$IMAGE_NAME" 2>/dev/null || true)"
+        stopped="$(podman ps -a \
+            --filter "label=ag-isolate.managed=true" \
+            --format '{{.Names}}|{{.State}}' 2>/dev/null || true)"
+        pruned=0
+        while IFS='|' read -r p_name p_state; do
+            [ -n "$p_name" ] || continue
+            if [ "$p_state" != "running" ]; then
+                remove_container_and_snapshot "$p_name" "$base_id"
+                echo "[✓] Удалён остановленный контейнер: ${p_name}"
+                pruned=$((pruned + 1))
+            fi
+        done <<< "$stopped"
+        [ "$pruned" -gt 0 ] || echo "[i] Остановленных контейнеров ag-isolate не найдено."
+        exit 0
+        ;;
+esac
 
 PROMPT="[Y/n]"
 DEFAULT="Y"
 
-if [[ ! "$PWD" =~ $ALLOWED_DIR ]]; then
-    echo "ВНИМАНИЕ: запуск Antigravity в $PWD небезопасен"
+if ! is_safe_dir "$WORK_DIR" "$HOME_REAL"; then
+    echo "ВНИМАНИЕ: запуск Antigravity в $WORK_DIR небезопасен"
     PROMPT="[y/N]"
     DEFAULT="N"
 fi
 
-read -r -p "Запустить Antigravity в $PWD? $PROMPT " answer
+if ! read -r -p "Запустить Antigravity в $WORK_DIR? $PROMPT " answer; then
+    echo ""
+    echo "Запуск отменен"
+    exit 1
+fi
+
 case "${answer:-$DEFAULT}" in
     [Nn]*)
         echo "Запуск отменен"
         exit 1
         ;;
     [Yy]*)
-        echo "[*] Запуск Antigravity"
         ;;
     *)
         echo "Нераспознанный ввод, запуск отменен"
@@ -27,10 +439,146 @@ case "${answer:-$DEFAULT}" in
         ;;
 esac
 
-exec podman run --rm -it \
-    --memory=8g --cpus=4 --pids-limit=500 \
-    -v agy-gemini-data:/root/.gemini:Z \
-    -v agy-config-data:/root/.config/antigravity:Z \
-    -v "${PWD}:/workspace:Z" \
-    -w /workspace \
-    "${IMAGE_NAME}" "$@"
+if ! podman image exists "$IMAGE_NAME" 2>/dev/null; then
+    echo "[!] Образ '${IMAGE_NAME}' не найден. Выполните ./install.sh для сборки образа." >&2
+    exit 1
+fi
+
+ensure_host_dirs
+maybe_prompt_agent_ssh
+
+echo "[*] Запуск Antigravity"
+
+BASE_IMAGE_ID="$(podman image inspect --format '{{.Id}}' "$IMAGE_NAME" 2>/dev/null || true)"
+
+if [ "$RESET_CONTAINER" -eq 1 ] && podman container exists "$CONTAINER_NAME" 2>/dev/null; then
+    echo "[*] Пересоздание контейнера ${CONTAINER_NAME}..."
+    remove_container_and_snapshot "$CONTAINER_NAME" "$BASE_IMAGE_ID"
+fi
+
+SESSION_ID="$$-${RANDOM}"
+
+cleanup_session() {
+    trap - EXIT HUP TERM
+    if podman container exists "$CONTAINER_NAME" 2>/dev/null; then
+        local state
+        state="$(podman container inspect --format '{{.State.Status}}' "$CONTAINER_NAME" 2>/dev/null || true)"
+        if [ "$state" = "running" ]; then
+            if podman exec "$CONTAINER_NAME" /bin/sh -c '
+                rm -f "/run/agy-sessions/$1"
+                for f in /run/agy-sessions/*; do
+                    [ -f "$f" ] || continue
+                    pid="$(cat "$f" 2>/dev/null || true)"
+                    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                        exit 1
+                    fi
+                    rm -f "$f"
+                done
+                exit 0
+            ' _ "$SESSION_ID" >/dev/null 2>&1; then
+                podman stop -t 2 "$CONTAINER_NAME" >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+}
+
+trap cleanup_session EXIT HUP TERM
+trap : INT QUIT
+
+run_detached_container() {
+    local run_image="$1" base_img_label="$2"
+    local port_args=()
+    for ps in "${PORT_SPECS[@]+"${PORT_SPECS[@]}"}"; do
+        port_args+=(-p "$ps")
+    done
+
+    podman run -d \
+        --name "$CONTAINER_NAME" \
+        --label "ag-isolate.managed=true" \
+        --label "ag-isolate.workspace=${WORK_DIR}" \
+        --label "ag-isolate.ports=${DESIRED_PORTS_LABEL}" \
+        --label "ag-isolate.base_image=${base_img_label}" \
+        --memory="$MEMORY_LIMIT" \
+        --cpus="$CPU_LIMIT" \
+        --pids-limit="$PIDS_LIMIT" \
+        "${port_args[@]+"${port_args[@]}"}" \
+        -e "HOME=${AGY_AGENT_HOME}" \
+        -e "AGY_WORKDIR=${CONTAINER_WORK_DIR}" \
+        -e "AGY_UPDATE_TTL=${UPDATE_TTL}" \
+        -v "${CONFIG_DIR}:/agy/host-config:ro,z" \
+        -v "${AGY_AGENT_HOME}/.gemini:${AGY_AGENT_HOME}/.gemini:z" \
+        -v "${AGY_AGENT_HOME}/.config/antigravity:${AGY_AGENT_HOME}/.config/antigravity:z" \
+        -v agy-cache-data:/agy/cache:z \
+        -v "${WORK_DIR}:${CONTAINER_WORK_DIR}:Z" \
+        -w "$CONTAINER_WORK_DIR" \
+        --entrypoint /bin/sh \
+        "$run_image" \
+        -c 'trap "exit 0" TERM INT; while :; do sleep 86400 & wait $!; done' >/dev/null
+}
+
+if ! podman container exists "$CONTAINER_NAME" 2>/dev/null; then
+    echo "[*] Создание контейнера ${CONTAINER_NAME}..."
+    run_detached_container "$IMAGE_NAME" "$BASE_IMAGE_ID"
+else
+    inspect_out="$(podman container inspect --format '{{.State.Status}}|{{.Image}}|{{index .Config.Labels "ag-isolate.ports"}}|{{index .Config.Labels "ag-isolate.base_image"}}' "$CONTAINER_NAME" 2>/dev/null || printf 'unknown|||')"
+    IFS='|' read -r c_status c_image c_ports c_base_img <<< "$inspect_out"
+    [ -n "$c_base_img" ] || c_base_img="$c_image"
+
+    if [ -n "$c_base_img" ] && [ -n "$BASE_IMAGE_ID" ] && [ "$c_base_img" != "$BASE_IMAGE_ID" ]; then
+        echo "[i] Образ ${IMAGE_NAME} был обновлён (чтобы пересоздать контейнер проекта: agy-c --reset)"
+    fi
+
+    if [ "$c_ports" != "$DESIRED_PORTS_LABEL" ]; then
+        if [ "$c_status" = "running" ]; then
+            if [ -n "$DESIRED_PORTS_LABEL" ]; then
+                trap - EXIT HUP TERM
+                echo "[!] Контейнер ${CONTAINER_NAME} уже запущен в другой сессии (текущие порты: '${c_ports:-нет}')." >&2
+                echo "    Закройте активную сессию, чтобы применить новый проброс портов (${DESIRED_PORTS_LABEL})." >&2
+                exit 1
+            fi
+            echo "[*] Подключение к активному контейнеру ${CONTAINER_NAME}..."
+        else
+            if [ -n "$DESIRED_PORTS_LABEL" ]; then
+                echo "[*] Открытие одноразовых портов (${DESIRED_PORTS_LABEL}) на текущий запуск..."
+            else
+                echo "[*] Закрытие одноразовых портов прошлой сессии..."
+            fi
+
+            snap_tag="localhost/ag-isolate-snap-${CONTAINER_NAME}:latest"
+            podman commit --quiet "$CONTAINER_NAME" "$snap_tag" >/dev/null
+            remove_container_and_snapshot "$CONTAINER_NAME" "$BASE_IMAGE_ID"
+            run_detached_container "$snap_tag" "$c_base_img"
+            podman untag "$snap_tag" >/dev/null 2>&1 || true
+        fi
+    else
+        if [ "$c_status" != "running" ]; then
+            echo "[*] Запуск контейнера ${CONTAINER_NAME}..."
+            podman start "$CONTAINER_NAME" >/dev/null
+        else
+            echo "[*] Подключение к активному контейнеру ${CONTAINER_NAME}..."
+        fi
+    fi
+fi
+
+if [ "$#" -eq 0 ]; then
+    set -- agy --dangerously-skip-permissions
+fi
+
+EXEC_ARGS=(-i)
+if [ -t 0 ] && [ -t 1 ]; then
+    EXEC_ARGS=(-it)
+fi
+EXEC_ARGS+=(
+    -w "$CONTAINER_WORK_DIR"
+    -e "HOME=${AGY_AGENT_HOME}"
+    -e "AGY_WORKDIR=${CONTAINER_WORK_DIR}"
+    -e "AGY_SESSION_ID=${SESSION_ID}"
+    -e "AGY_FORCE_UPDATE=${FORCE_UPDATE}"
+    -e "AGY_UPDATE_TTL=${UPDATE_TTL}"
+)
+[ -n "${TERM:-}" ] && EXEC_ARGS+=(-e "TERM=${TERM}")
+[ -n "${COLORTERM:-}" ] && EXEC_ARGS+=(-e "COLORTERM=${COLORTERM}")
+
+rc=0
+podman exec "${EXEC_ARGS[@]}" "$CONTAINER_NAME" /agy/entrypoint.sh "$@" || rc=$?
+exit "$rc"

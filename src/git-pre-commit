@@ -1,0 +1,48 @@
+#!/bin/bash
+set -euo pipefail
+
+# Глобальный защитный pre-commit хук ag-isolate:
+# 1. Потоково (без загрузки файлов в память Bash) блокирует коммит любых приватных ключей.
+# 2. Прозрачно передаёт управление локальному pre-commit хуку репозитория (Husky, pre-commit и др.).
+
+if git rev-parse --verify HEAD >/dev/null 2>&1; then
+    against="HEAD"
+else
+    against="$(git hash-object -t tree /dev/null)"
+fi
+
+agent_key_tail=""
+if [ -r /root/.ssh/id_ed25519 ]; then
+    agent_key_tail="$(awk '!/^-----/ && length($0) >= 24 { frag=$0 } END { if (frag) print frag }' /root/.ssh/id_ed25519 2>/dev/null || true)"
+fi
+
+blocked=0
+while IFS= read -r -d '' path; do
+    [ -n "$path" ] || continue
+
+    if { git cat-file blob ":${path}" 2>/dev/null || true; } | LC_ALL=C grep -aqE -- '-----BEGIN ([A-Z0-9]+ )?PRIVATE KEY-----|b3BlbnNzaC1rZXktdjE'; then
+        echo "[!] БЛОКИРОВКА БЕЗОПАСНОСТИ (ag-isolate): В файле '${path}' обнаружен приватный ключ!" >&2
+        blocked=1
+    elif [ -n "$agent_key_tail" ] && { git cat-file blob ":${path}" 2>/dev/null || true; } | LC_ALL=C grep -aqF -- "$agent_key_tail"; then
+        echo "[!] БЛОКИРОВКА БЕЗОПАСНОСТИ (ag-isolate): В файле '${path}' обнаружен фрагмент SSH-ключа агента!" >&2
+        blocked=1
+    fi
+done < <(git diff --cached --name-only -z --diff-filter=ACMR "$against" 2>/dev/null || true)
+
+if [ "$blocked" -ne 0 ]; then
+    echo "[!] Коммит отменён для предотвращения утечки приватного ключа в Git / GitHub." >&2
+    echo "    Уберите файл из индекса: git rm --cached <файл>" >&2
+    exit 1
+fi
+
+git_common_dir="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+local_hook="${git_common_dir:+${git_common_dir}/hooks/pre-commit}"
+if [ -n "$local_hook" ] && [ -x "$local_hook" ]; then
+    self_real="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+    local_real="$(readlink -f "$local_hook" 2>/dev/null || printf '%s' "$local_hook")"
+    if [ "$local_real" != "$self_real" ]; then
+        exec "$local_hook" "$@"
+    fi
+fi
+
+exit 0

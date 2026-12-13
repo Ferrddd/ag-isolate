@@ -1,0 +1,14 @@
+# Private keys & secrets
+id_ed25519
+id_ed25519*
+!*.pub
+id_rsa*
+id_ecdsa*
+id_dsa*
+*.pem
+*.key
+*.p12
+*.pfx
+.env
+.env.*
+!.env.example
