@@ -1,3 +1,10 @@
+# Build & runtime artifacts
+dist/
+*.tar.gz
+.DS_Store
+__pycache__/
+*.py[cod]
+
 # Private keys & secrets
 id_ed25519
 id_ed25519*
