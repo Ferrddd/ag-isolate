@@ -9,7 +9,7 @@ RUN /agy/container-config.sh && rm -f /agy/container-config.sh
 
 COPY --chmod=755 entrypoint.sh /agy/entrypoint.sh
 
-ARG AG_BYPASS_VERSION=v1.0.6
+ARG AG_BYPASS_VERSION=v1.1.0
 COPY ag-bypass /agy/image/ag-bypass
 RUN if [ -f /agy/image/ag-bypass/ag ] && [ -d /agy/image/ag-bypass/core ]; then \
         chmod +x /agy/image/ag-bypass/ag && \

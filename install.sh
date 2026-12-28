@@ -18,7 +18,7 @@ if [ ! -f "ag-bypass/ag" ] || [ ! -d "ag-bypass/core" ]; then
     EFFECTIVE_URL="$(curl -fsSLI --connect-timeout 5 --max-time 10 -o /dev/null -w '%{url_effective}' "$AG_REL_URL" 2>/dev/null || true)"
     AG_TAG="${EFFECTIVE_URL##*/}"
     if [[ ! "$AG_TAG" =~ ^v?[0-9]+(\.[0-9]+)+$ ]]; then
-        AG_TAG="v1.0.6"
+        AG_TAG="v1.1.0"
     fi
 
     TMP_AG="$(mktemp -d)"
@@ -82,7 +82,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     fi
 fi
 
-AG_BYPASS_VER="$(git -C ag-bypass describe --tags --exact-match 2>/dev/null || echo "v1.0.6")"
+AG_BYPASS_VER="$(git -C ag-bypass describe --tags --exact-match 2>/dev/null || echo "v1.1.0")"
 podman build --build-arg "AG_BYPASS_VERSION=${AG_BYPASS_VER}" -t agy-box -f Dockerfile .
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ag-isolate"
@@ -95,6 +95,20 @@ rm -rf "$CONFIG_DIR/.runtime"
 
 if [ ! -f "$CONFIG_DIR/ag-bypass.json" ] && [ -f "ag-bypass/config.json" ]; then
     install -m 600 ag-bypass/config.json "$CONFIG_DIR/ag-bypass.json"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c '
+import json, sys
+p = sys.argv[1]
+with open(p, encoding="utf-8") as f:
+    data = json.load(f)
+if isinstance(data, dict):
+    data["max_hosts_ips"] = 1
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+' "$CONFIG_DIR/ag-bypass.json" 2>/dev/null || true
+    fi
+    chmod 600 "$CONFIG_DIR/ag-bypass.json"
     echo "[✓] Создан конфиг SNI/DNS на хосте: $CONFIG_DIR/ag-bypass.json"
 elif [ -f "$CONFIG_DIR/ag-bypass.json" ]; then
     echo "[i] Сохранён существующий конфиг SNI/DNS: $CONFIG_DIR/ag-bypass.json"
@@ -107,6 +121,7 @@ if [ ! -f "$CONFIG_DIR/settings.conf" ]; then
 # Глобальные настройки ag-isolate
 # Раскомментируйте нужные параметры для переопределения значений по умолчанию:
 
+# AGY_CONTAINER_NAME=agy-main
 # AGY_MEMORY=8g
 # AGY_CPUS=4
 # AGY_PIDS_LIMIT=500
@@ -161,31 +176,52 @@ if [[ ":${PATH}:" != *":$HOME/.local/bin:"* ]]; then
     echo "[i] Добавьте $HOME/.local/bin в переменную PATH вашей оболочки."
 fi
 
-EXISTING_CONTAINERS="$(podman ps -a --filter "label=ag-isolate.managed=true" --format '{{.Names}}' 2>/dev/null || true)"
+EXISTING_CONTAINERS="$(podman ps -a --filter "label=ag-isolate.managed=true" --format '{{.Names}}|{{.State}}' 2>/dev/null || true)"
 if [ -n "$EXISTING_CONTAINERS" ] && [ -t 0 ]; then
     echo ""
-    echo "Найдены существующие контейнеры проектов:"
-    while IFS= read -r cname; do
-        [ -n "$cname" ] && printf '  - %s\n' "$cname"
+    echo "Найдены существующие контейнеры ag-isolate:"
+    while IFS='|' read -r cname cstate; do
+        [ -n "$cname" ] && printf '  - %s (%s)\n' "$cname" "${cstate:-unknown}"
     done <<< "$EXISTING_CONTAINERS"
 
-    if read -r -p "Пересоздать их из нового образа (установленные вручную внутри них пакеты будут сброшены)? [y/N] " rebuild_ans; then
+    if read -r -p "Удалить остановленные контейнеры, чтобы при следующем запуске agy-c использовался единый контейнер из нового образа (установленные вручную пакеты будут сброшены)? [y/N] " rebuild_ans; then
         case "${rebuild_ans:-N}" in
             [Yy]*)
                 NEW_BASE_ID="$(podman image inspect --format '{{.Id}}' agy-box 2>/dev/null || true)"
-                while IFS= read -r cname; do
+                NEW_BASE_NORM="${NEW_BASE_ID#sha256:}"
+                while IFS='|' read -r cname cstate; do
                     [ -n "$cname" ] || continue
+                    if [ "$cstate" = "running" ] || [ "$cstate" = "paused" ] || [ "$cstate" = "restarting" ]; then
+                        echo "[!] Контейнер ${cname} сейчас активен (${cstate}), пропущен."
+                        continue
+                    fi
                     meta="$(podman container inspect --format '{{.Image}}|{{index .Config.Labels "ag-isolate.base_image"}}' "$cname" 2>/dev/null || printf '|')"
                     IFS='|' read -r c_img c_base <<< "$meta"
+                    c_img_norm="${c_img#sha256:}"
+                    c_base_norm="${c_base#sha256:}"
+                    ancestors="$(podman history --format '{{.ID}}' --no-trunc "$c_img" 2>/dev/null || true)"
                     podman rm -f "$cname" >/dev/null
-                    if [ -n "$c_img" ] && [ "$c_img" != "$NEW_BASE_ID" ] && [ "$c_img" != "$c_base" ]; then
-                        podman rmi "$c_img" >/dev/null 2>&1 || true
+                    if [ -n "$c_img_norm" ] && [ "$c_img_norm" != "$NEW_BASE_NORM" ] && [ "$c_img_norm" != "$c_base_norm" ]; then
+                        while IFS= read -r anc; do
+                            anc_norm="${anc#sha256:}"
+                            [ -n "$anc_norm" ] || continue
+                            case "$anc_norm" in
+                                \<missing\>|missing) continue ;;
+                            esac
+                            if [ -n "$NEW_BASE_NORM" ] && [ "$anc_norm" = "$NEW_BASE_NORM" ]; then
+                                continue
+                            fi
+                            if [ -n "$c_base_norm" ] && [ "$anc_norm" = "$c_base_norm" ]; then
+                                continue
+                            fi
+                            podman rmi "$anc" >/dev/null 2>&1 || true
+                        done <<< "$ancestors"
                     fi
-                    echo "[✓] Контейнер ${cname} удалён (будет создан заново при запуске agy-c)."
+                    echo "[✓] Контейнер ${cname} удалён (при запуске agy-c будет создан единый контейнер)."
                 done <<< "$EXISTING_CONTAINERS"
                 ;;
             *)
-                echo "[i] Существующие контейнеры сохранены (для пересоздания отдельного проекта: agy-c --reset)."
+                echo "[i] Существующие контейнеры сохранены (для пересоздания единого контейнера: agy-c --reset, для очистки старых: agy-c --prune)."
                 ;;
         esac
     fi

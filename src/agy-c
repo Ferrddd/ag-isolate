@@ -27,7 +27,7 @@ load_settings_conf() {
             val="${val%\'}"
         fi
         case "$key" in
-            AGY_IMAGE|AGY_MEMORY|AGY_CPUS|AGY_PIDS_LIMIT|AGY_UPDATE_TTL)
+            AGY_IMAGE|AGY_CONTAINER_NAME|AGY_MEMORY|AGY_CPUS|AGY_PIDS_LIMIT|AGY_UPDATE_TTL)
                 if [ -z "${!key:-}" ]; then
                     printf -v "$key" '%s' "$val"
                 fi
@@ -39,28 +39,32 @@ load_settings_conf() {
 load_settings_conf "${CONFIG_DIR}/settings.conf"
 
 IMAGE_NAME="${AGY_IMAGE:-agy-box}"
+CONTAINER_NAME="${AGY_CONTAINER_NAME:-agy-main}"
 MEMORY_LIMIT="${AGY_MEMORY:-8g}"
 CPU_LIMIT="${AGY_CPUS:-4}"
 PIDS_LIMIT="${AGY_PIDS_LIMIT:-500}"
 UPDATE_TTL="${AGY_UPDATE_TTL:-21600}"
+LOCK_DIR="${DATA_DIR}/.agy-c.lock"
 
 usage() {
     cat <<'EOF'
 Использование: agy-c [ОПЦИИ] [--] [КОМАНДА [АРГУМЕНТЫ...]]
 
-Запускает Google Antigravity CLI в постоянном изолированном контейнере Podman,
-привязанном к текущей рабочей директории. Установленные пакеты сохраняются
-между сессиями, а ссылки на файлы и артефакты кликабельны из терминала хоста.
+Запускает Google Antigravity CLI в едином постоянном изолированном контейнере
+Podman (agy-main), подключая к нему только текущую рабочую директорию.
+Установленные пакеты сохраняются между проектами и сессиями, ссылки на файлы
+и артефакты кликабельны из терминала хоста, а повторный вход в уже открытый
+контейнер блокируется.
 
 Опции:
   -p, --port SPEC   Одноразовый проброс порта на текущий запуск (можно несколько раз).
                     Примеры: -p 3000, -p 8080:3000 (по умолчанию бинд на 127.0.0.1)
   --setup-ssh       Сгенерировать изолированный SSH-ключ агента и выйти
-  --reset           Пересоздать контейнер текущей директории с чистого образа
+  --reset           Пересоздать единый контейнер с чистого образа
   --update          Принудительно проверить обновления ag-bypass и Antigravity CLI
-  --remove          Удалить сохранённый контейнер текущей директории и выйти
-  --list            Показать все сохранённые контейнеры ag-isolate
-  --prune           Удалить все остановленные контейнеры ag-isolate и выйти
+  --remove          Удалить сохранённый контейнер ag-isolate и выйти
+  --list            Показать сохранённые контейнеры ag-isolate
+  --prune           Удалить старые/лишние остановленные контейнеры ag-isolate и выйти
   -h, --help        Показать эту справку
 
 Конфигурация на хосте:
@@ -71,26 +75,9 @@ usage() {
 Примеры:
   agy-c                       Запуск агента Antigravity в текущей папке
   agy-c -p 3000 -p 8000:8000  Запуск с пробросом портов 3000 и 8080->8000 на этот сеанс
-  agy-c bash                  Открыть оболочку bash в контейнере проекта
-  agy-c --reset               Пересоздать контейнер проекта с чистого образа
+  agy-c bash                  Открыть оболочку bash в едином контейнере
+  agy-c --reset               Пересоздать единый контейнер с чистого образа
 EOF
-}
-
-hash_path() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        printf '%s' "$1" | sha256sum | cut -c1-8
-    elif command -v shasum >/dev/null 2>&1; then
-        printf '%s' "$1" | shasum -a 256 | cut -c1-8
-    else
-        printf '%s' "$1" | cksum | awk '{printf "%08x", $1}' | cut -c1-8
-    fi
-}
-
-make_container_name() {
-    local dir="$1" slug
-    slug="$(basename "$dir" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -E 's/[^a-z0-9_.-]+/-/g; s/^[._-]+//; s/[._-]+$//' | cut -c1-28 | LC_ALL=C sed -E 's/[._-]+$//')"
-    [ -n "$slug" ] || slug="workspace"
-    printf 'agy-%s-%s' "$slug" "$(hash_path "$dir")"
 }
 
 is_safe_dir() {
@@ -160,15 +147,284 @@ ensure_host_dirs() {
     chmod 700 "$CONFIG_DIR" "${CONFIG_DIR}/ssh" "$DATA_DIR" "$AGY_AGENT_HOME" 2>/dev/null || true
 }
 
+normalize_img_id() {
+    local id="${1:-}"
+    printf '%s' "${id#sha256:}"
+}
+
+collect_ancestor_images() {
+    local img="$1"
+    [ -n "$img" ] || return 0
+    podman history --format '{{.ID}}' --no-trunc "$img" 2>/dev/null || true
+}
+
+cleanup_intermediate_images() {
+    local base_norm c_base_norm anc anc_norm
+    base_norm="$(normalize_img_id "${1:-}")"
+    c_base_norm="$(normalize_img_id "${2:-}")"
+    shift 2 || true
+    for anc in "$@"; do
+        anc_norm="$(normalize_img_id "$anc")"
+        [ -n "$anc_norm" ] || continue
+        case "$anc_norm" in
+            \<missing\>|missing) continue ;;
+        esac
+        if [ -n "$base_norm" ] && [ "$anc_norm" = "$base_norm" ]; then
+            continue
+        fi
+        if [ -n "$c_base_norm" ] && [ "$anc_norm" = "$c_base_norm" ]; then
+            continue
+        fi
+        podman rmi "$anc" >/dev/null 2>&1 || true
+    done
+}
+
 remove_container_and_snapshot() {
     local cname="$1" base_id="${2:-}"
     [ -n "$base_id" ] || base_id="$(podman image inspect --format '{{.Id}}' "$IMAGE_NAME" 2>/dev/null || true)"
-    local meta c_img c_base
+    local meta c_img c_base c_img_norm base_norm c_base_norm
     meta="$(podman container inspect --format '{{.Image}}|{{index .Config.Labels "ag-isolate.base_image"}}' "$cname" 2>/dev/null || printf '|')"
     IFS='|' read -r c_img c_base <<< "$meta"
+    c_img_norm="$(normalize_img_id "$c_img")"
+    base_norm="$(normalize_img_id "$base_id")"
+    c_base_norm="$(normalize_img_id "$c_base")"
+    local ancestors=() line
+    if [ -n "$c_img_norm" ] && [ "$c_img_norm" != "$base_norm" ] && [ "$c_img_norm" != "$c_base_norm" ]; then
+        while IFS= read -r line; do
+            [ -n "$line" ] && ancestors+=("$line")
+        done < <(collect_ancestor_images "$c_img")
+    fi
     podman rm -f "$cname" >/dev/null
-    if [ -n "$c_img" ] && [ "$c_img" != "$base_id" ] && [ "$c_img" != "$c_base" ]; then
+    if [ "${#ancestors[@]}" -gt 0 ]; then
+        cleanup_intermediate_images "$base_id" "$c_base" "${ancestors[@]}"
+    elif [ -n "$c_img_norm" ] && [ "$c_img_norm" != "$base_norm" ] && [ "$c_img_norm" != "$c_base_norm" ]; then
         podman rmi "$c_img" >/dev/null 2>&1 || true
+    fi
+}
+
+LOCK_PID=""
+LOCK_WS=""
+HAVE_HOST_LOCK=0
+OWN_CONTAINER_RUN=0
+
+read_lock_info() {
+    LOCK_PID=""
+    LOCK_WS=""
+    [ -d "$LOCK_DIR" ] || return 1
+    local wait_i=0
+    while [ "$wait_i" -lt 5 ] && [ ! -s "${LOCK_DIR}/pid" ]; do
+        [ -d "$LOCK_DIR" ] || return 1
+        sleep 0.1
+        wait_i=$((wait_i + 1))
+    done
+    [ -r "${LOCK_DIR}/pid" ] || return 1
+    LOCK_PID="$(tr -d '[:space:]' < "${LOCK_DIR}/pid" 2>/dev/null || true)"
+    LOCK_WS="$(cat "${LOCK_DIR}/workspace" 2>/dev/null || true)"
+    [[ "$LOCK_PID" =~ ^[0-9]+$ ]]
+}
+
+is_lock_alive_quiet() {
+    read_lock_info || return 1
+    if [ "$HAVE_HOST_LOCK" -eq 1 ] && [ "$LOCK_PID" = "$$" ]; then
+        return 1
+    fi
+    kill -0 "$LOCK_PID" 2>/dev/null
+}
+
+is_lock_alive() {
+    if is_lock_alive_quiet; then
+        echo "[!] Контейнер ${CONTAINER_NAME} уже открыт в другой сессии (PID: ${LOCK_PID}${LOCK_WS:+, директория: ${LOCK_WS}})." >&2
+        echo "    Закройте активную сессию перед повторным запуском." >&2
+        return 0
+    fi
+    return 1
+}
+
+acquire_host_lock() {
+    mkdir -p "$DATA_DIR"
+    chmod 700 "$DATA_DIR" 2>/dev/null || true
+    local attempt=0 reclaim_dir="${LOCK_DIR}.reclaim" r_wait r_pid
+    while [ "$attempt" -lt 20 ]; do
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            printf '%s\n' "$$" > "${LOCK_DIR}/pid.tmp"
+            mv -f "${LOCK_DIR}/pid.tmp" "${LOCK_DIR}/pid"
+            printf '%s\n' "$WORK_DIR" > "${LOCK_DIR}/workspace.tmp"
+            mv -f "${LOCK_DIR}/workspace.tmp" "${LOCK_DIR}/workspace"
+            HAVE_HOST_LOCK=1
+            return 0
+        fi
+        if is_lock_alive; then
+            return 1
+        fi
+        if mkdir "$reclaim_dir" 2>/dev/null; then
+            printf '%s\n' "$$" > "${reclaim_dir}/pid" 2>/dev/null || true
+            if [ -d "$LOCK_DIR" ] && ! is_lock_alive_quiet; then
+                rm -rf "$LOCK_DIR"
+            fi
+            rm -rf "$reclaim_dir"
+        else
+            r_wait=0
+            while [ -d "$reclaim_dir" ] && [ "$r_wait" -lt 5 ]; do
+                sleep 0.1
+                r_wait=$((r_wait + 1))
+            done
+            if [ -d "$reclaim_dir" ]; then
+                r_pid="$(cat "${reclaim_dir}/pid" 2>/dev/null || true)"
+                if ! [[ "$r_pid" =~ ^[0-9]+$ ]] || ! kill -0 "$r_pid" 2>/dev/null; then
+                    rm -rf "$reclaim_dir"
+                fi
+            fi
+        fi
+        attempt=$((attempt + 1))
+    done
+    echo "[!] Не удалось получить блокировку запуска контейнера ${CONTAINER_NAME}." >&2
+    return 1
+}
+
+release_host_lock() {
+    if [ "$HAVE_HOST_LOCK" -eq 1 ] && [ -d "$LOCK_DIR" ]; then
+        local owner_pid=""
+        owner_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+        if [ -z "$owner_pid" ] || [ "$owner_pid" = "$$" ]; then
+            rm -rf "$LOCK_DIR"
+        fi
+    fi
+    HAVE_HOST_LOCK=0
+}
+
+probe_container_busy() {
+    local cname="$1" probe_out st
+    probe_out="$(podman exec "$cname" /bin/sh -c '
+        for f in /run/agy-sessions/*; do
+            [ -f "$f" ] || continue
+            read -r p < "$f" 2>/dev/null || p=""
+            case "$p" in
+                ""|*[!0-9]*) continue ;;
+            esac
+            if kill -0 "$p" 2>/dev/null; then
+                echo "BUSY"
+                exit 0
+            fi
+        done
+
+        hc_pid=""
+        hc_valid=0
+        if [ -r /run/agy-healthcheck.pid ]; then
+            read -r hc_pid < /run/agy-healthcheck.pid 2>/dev/null || hc_pid=""
+            case "$hc_pid" in
+                ""|*[!0-9]*) hc_pid="" ;;
+            esac
+        fi
+        if [ -n "$hc_pid" ] && [ -r "/proc/${hc_pid}/comm" ]; then
+            read -r hc_comm < "/proc/${hc_pid}/comm" 2>/dev/null || hc_comm=""
+            case "$hc_comm" in
+                entrypoint.sh|sh) hc_valid=1 ;;
+            esac
+        fi
+
+        self_pid="$$"
+        for d in /proc/[0-9]*; do
+            [ -d "$d" ] || continue
+            p="${d#/proc/}"
+            [ "$p" = "1" ] && continue
+            [ "$p" = "$self_pid" ] && continue
+            [ "$hc_valid" -eq 1 ] && [ "$p" = "$hc_pid" ] && continue
+            read -r stat_line < "$d/stat" 2>/dev/null || continue
+            stat_tail="${stat_line##*) }"
+            set -- $stat_tail
+            ppid="${2:-}"
+            [ -n "$ppid" ] || continue
+            [ "$ppid" = "1" ] && continue
+            [ "$hc_valid" -eq 1 ] && [ "$ppid" = "$hc_pid" ] && continue
+            [ "$ppid" = "$self_pid" ] && continue
+            echo "BUSY"
+            exit 0
+        done
+        echo "IDLE"
+    ' 2>/dev/null || true)"
+
+    case "$probe_out" in
+        *BUSY*)
+            return 0
+            ;;
+        *IDLE*)
+            return 1
+            ;;
+        *)
+            st="$(podman container inspect --format '{{.State.Status}}' "$cname" 2>/dev/null || true)"
+            [ "$st" = "running" ] && return 0 || return 1
+            ;;
+    esac
+}
+
+check_no_active_session() {
+    local stop_orphans="${1:-0}"
+    local rows r_name r_stat r_ws found_main=0 c_st c_ws
+
+    if [ "$HAVE_HOST_LOCK" -eq 0 ] && is_lock_alive; then
+        return 1
+    fi
+
+    rows="$(podman ps -a \
+        --filter "label=ag-isolate.managed=true" \
+        --format '{{.Names}}|{{.State}}|{{index .Labels "ag-isolate.workspace"}}' 2>/dev/null || true)"
+
+    while IFS='|' read -r r_name r_stat r_ws; do
+        [ -n "$r_name" ] || continue
+        [ "$r_name" = "$CONTAINER_NAME" ] && found_main=1
+        case "$r_stat" in
+            running)
+                if probe_container_busy "$r_name"; then
+                    echo "[!] Контейнер ${r_name} уже открыт в другой сессии${r_ws:+ (директория: ${r_ws})}." >&2
+                    echo "    Закройте активную сессию перед повторным запуском." >&2
+                    return 1
+                fi
+                if [ "$stop_orphans" -eq 1 ]; then
+                    echo "[*] Остановка незавершённого контейнера ${r_name}..."
+                    podman stop -t 2 "$r_name" >/dev/null 2>&1 || true
+                fi
+                ;;
+            paused|restarting)
+                echo "[!] Контейнер ${r_name} сейчас активен (статус: ${r_stat}${r_ws:+, директория: ${r_ws}})." >&2
+                echo "    Завершите работу контейнера перед повторным запуском." >&2
+                return 1
+                ;;
+        esac
+    done <<< "$rows"
+
+    if [ "$found_main" -eq 0 ] && podman container exists "$CONTAINER_NAME" 2>/dev/null; then
+        c_st="$(podman container inspect --format '{{.State.Status}}' "$CONTAINER_NAME" 2>/dev/null || true)"
+        c_ws="$(podman container inspect --format '{{index .Config.Labels "ag-isolate.workspace"}}' "$CONTAINER_NAME" 2>/dev/null || true)"
+        case "$c_st" in
+            running)
+                if probe_container_busy "$CONTAINER_NAME"; then
+                    echo "[!] Контейнер ${CONTAINER_NAME} уже открыт в другой сессии${c_ws:+ (директория: ${c_ws})}." >&2
+                    echo "    Закройте активную сессию перед повторным запуском." >&2
+                    return 1
+                fi
+                if [ "$stop_orphans" -eq 1 ]; then
+                    echo "[*] Остановка незавершённого контейнера ${CONTAINER_NAME}..."
+                    podman stop -t 2 "$CONTAINER_NAME" >/dev/null 2>&1 || true
+                fi
+                ;;
+            paused|restarting)
+                echo "[!] Контейнер ${CONTAINER_NAME} сейчас активен (статус: ${c_st})." >&2
+                return 1
+                ;;
+        esac
+    fi
+    return 0
+}
+
+warn_legacy_containers() {
+    local legacy_count=0 l_name
+    while IFS= read -r l_name; do
+        [ -n "$l_name" ] || continue
+        [ "$l_name" = "$CONTAINER_NAME" ] && continue
+        legacy_count=$((legacy_count + 1))
+    done < <(podman ps -a --filter "label=ag-isolate.managed=true" --format '{{.Names}}' 2>/dev/null || true)
+    if [ "$legacy_count" -gt 0 ]; then
+        echo "[i] Найдено старых контейнеров от прошлых версий: ${legacy_count}. Очистить лишние: agy-c --prune"
     fi
 }
 
@@ -358,13 +614,17 @@ if ! command -v podman >/dev/null 2>&1; then
     exit 1
 fi
 
+if ! [[ "$CONTAINER_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+    echo "[!] Некорректное имя контейнера AGY_CONTAINER_NAME: '${CONTAINER_NAME}'." >&2
+    exit 1
+fi
+
 WORK_DIR="$(pwd -P)"
 if [[ "$WORK_DIR" == *:* ]]; then
     echo "[!] Путь директории содержит символ ':' (${WORK_DIR}), несовместимый с синтаксисом томов Podman." >&2
     exit 1
 fi
 HOME_REAL="$(cd "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")"
-CONTAINER_NAME="$(make_container_name "$WORK_DIR")"
 CONTAINER_WORK_DIR="$(resolve_container_workdir "$WORK_DIR")"
 
 case "$ACTION" in
@@ -384,11 +644,14 @@ case "$ACTION" in
         exit 0
         ;;
     remove)
+        if ! check_no_active_session 1; then
+            exit 1
+        fi
         if podman container exists "$CONTAINER_NAME" 2>/dev/null; then
             remove_container_and_snapshot "$CONTAINER_NAME"
-            echo "[✓] Контейнер ${CONTAINER_NAME} (${WORK_DIR}) удалён."
+            echo "[✓] Контейнер ${CONTAINER_NAME} удалён."
         else
-            echo "[i] Контейнер для ${WORK_DIR} (${CONTAINER_NAME}) не найден."
+            echo "[i] Контейнер ${CONTAINER_NAME} не найден."
         fi
         exit 0
         ;;
@@ -398,18 +661,33 @@ case "$ACTION" in
             --filter "label=ag-isolate.managed=true" \
             --format '{{.Names}}|{{.State}}' 2>/dev/null || true)"
         pruned=0
+        skipped_running=0
         while IFS='|' read -r p_name p_state; do
             [ -n "$p_name" ] || continue
+            [ "$p_name" = "$CONTAINER_NAME" ] && continue
             if [ "$p_state" != "running" ]; then
                 remove_container_and_snapshot "$p_name" "$base_id"
-                echo "[✓] Удалён остановленный контейнер: ${p_name}"
+                echo "[✓] Удалён старый контейнер: ${p_name}"
                 pruned=$((pruned + 1))
+            else
+                echo "[i] Пропущен активный старый контейнер: ${p_name}"
+                skipped_running=$((skipped_running + 1))
             fi
         done <<< "$stopped"
-        [ "$pruned" -gt 0 ] || echo "[i] Остановленных контейнеров ag-isolate не найдено."
+        if [ "$pruned" -eq 0 ] && [ "$skipped_running" -eq 0 ]; then
+            if podman container exists "$CONTAINER_NAME" 2>/dev/null; then
+                echo "[i] Лишних остановленных контейнеров не найдено (основной контейнер ${CONTAINER_NAME} сохранён; для удаления: agy-c --remove)."
+            else
+                echo "[i] Лишних остановленных контейнеров ag-isolate не найдено."
+            fi
+        fi
         exit 0
         ;;
 esac
+
+if ! check_no_active_session 0; then
+    exit 1
+fi
 
 PROMPT="[Y/n]"
 DEFAULT="Y"
@@ -447,6 +725,39 @@ fi
 ensure_host_dirs
 maybe_prompt_agent_ssh
 
+SESSION_ID="$$-${RANDOM}"
+
+BACKUP_CONTAINER_NAME=""
+
+cleanup_session() {
+    trap - EXIT HUP TERM
+    if [ -n "$BACKUP_CONTAINER_NAME" ] \
+        && ! podman container exists "$CONTAINER_NAME" 2>/dev/null \
+        && podman container exists "$BACKUP_CONTAINER_NAME" 2>/dev/null; then
+        podman rename "$BACKUP_CONTAINER_NAME" "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    fi
+    if [ "$OWN_CONTAINER_RUN" -eq 1 ] && podman container exists "$CONTAINER_NAME" 2>/dev/null; then
+        local state
+        state="$(podman container inspect --format '{{.State.Status}}' "$CONTAINER_NAME" 2>/dev/null || true)"
+        if [ "$state" = "running" ]; then
+            podman exec "$CONTAINER_NAME" /bin/sh -c 'rm -f "/run/agy-sessions/$1"' _ "$SESSION_ID" >/dev/null 2>&1 || true
+            podman stop -t 2 "$CONTAINER_NAME" >/dev/null 2>&1 || true
+        fi
+    fi
+    release_host_lock
+}
+
+if ! acquire_host_lock; then
+    exit 1
+fi
+
+trap cleanup_session EXIT HUP TERM
+trap : INT QUIT
+
+if ! check_no_active_session 1; then
+    exit 1
+fi
+
 echo "[*] Запуск Antigravity"
 
 BASE_IMAGE_ID="$(podman image inspect --format '{{.Id}}' "$IMAGE_NAME" 2>/dev/null || true)"
@@ -455,35 +766,6 @@ if [ "$RESET_CONTAINER" -eq 1 ] && podman container exists "$CONTAINER_NAME" 2>/
     echo "[*] Пересоздание контейнера ${CONTAINER_NAME}..."
     remove_container_and_snapshot "$CONTAINER_NAME" "$BASE_IMAGE_ID"
 fi
-
-SESSION_ID="$$-${RANDOM}"
-
-cleanup_session() {
-    trap - EXIT HUP TERM
-    if podman container exists "$CONTAINER_NAME" 2>/dev/null; then
-        local state
-        state="$(podman container inspect --format '{{.State.Status}}' "$CONTAINER_NAME" 2>/dev/null || true)"
-        if [ "$state" = "running" ]; then
-            if podman exec "$CONTAINER_NAME" /bin/sh -c '
-                rm -f "/run/agy-sessions/$1"
-                for f in /run/agy-sessions/*; do
-                    [ -f "$f" ] || continue
-                    pid="$(cat "$f" 2>/dev/null || true)"
-                    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-                        exit 1
-                    fi
-                    rm -f "$f"
-                done
-                exit 0
-            ' _ "$SESSION_ID" >/dev/null 2>&1; then
-                podman stop -t 2 "$CONTAINER_NAME" >/dev/null 2>&1 || true
-            fi
-        fi
-    fi
-}
-
-trap cleanup_session EXIT HUP TERM
-trap : INT QUIT
 
 run_detached_container() {
     local run_image="$1" base_img_label="$2"
@@ -516,49 +798,103 @@ run_detached_container() {
         -c 'trap "exit 0" TERM INT; while :; do sleep 86400 & wait $!; done' >/dev/null
 }
 
-if ! podman container exists "$CONTAINER_NAME" 2>/dev/null; then
-    echo "[*] Создание контейнера ${CONTAINER_NAME}..."
-    run_detached_container "$IMAGE_NAME" "$BASE_IMAGE_ID"
-else
-    inspect_out="$(podman container inspect --format '{{.State.Status}}|{{.Image}}|{{index .Config.Labels "ag-isolate.ports"}}|{{index .Config.Labels "ag-isolate.base_image"}}' "$CONTAINER_NAME" 2>/dev/null || printf 'unknown|||')"
-    IFS='|' read -r c_status c_image c_ports c_base_img <<< "$inspect_out"
-    [ -n "$c_base_img" ] || c_base_img="$c_image"
+recreate_container_preserving_fs() {
+    local c_image="$1" c_base_img="$2" base_id="$3"
+    local snap_tag="localhost/ag-isolate-snap-${CONTAINER_NAME}:latest"
+    local backup_name="${CONTAINER_NAME}.bak.$$"
+    local layer_count="0" use_squash=0
+    local ancestors=() line
 
-    if [ -n "$c_base_img" ] && [ -n "$BASE_IMAGE_ID" ] && [ "$c_base_img" != "$BASE_IMAGE_ID" ]; then
-        echo "[i] Образ ${IMAGE_NAME} был обновлён (чтобы пересоздать контейнер проекта: agy-c --reset)"
+    layer_count="$(podman image inspect --format '{{len .RootFS.Layers}}' "$c_image" 2>/dev/null || printf '0')"
+    if [[ "$layer_count" =~ ^[0-9]+$ ]] && [ "$layer_count" -ge 32 ]; then
+        use_squash=1
+        while IFS= read -r line; do
+            [ -n "$line" ] && ancestors+=("$line")
+        done < <(collect_ancestor_images "$c_image")
     fi
 
-    if [ "$c_ports" != "$DESIRED_PORTS_LABEL" ]; then
-        if [ "$c_status" = "running" ]; then
-            if [ -n "$DESIRED_PORTS_LABEL" ]; then
-                trap - EXIT HUP TERM
-                echo "[!] Контейнер ${CONTAINER_NAME} уже запущен в другой сессии (текущие порты: '${c_ports:-нет}')." >&2
-                echo "    Закройте активную сессию, чтобы применить новый проброс портов (${DESIRED_PORTS_LABEL})." >&2
-                exit 1
-            fi
-            echo "[*] Подключение к активному контейнеру ${CONTAINER_NAME}..."
-        else
+    if [ "$use_squash" -eq 1 ]; then
+        if ! podman commit --squash --quiet "$CONTAINER_NAME" "$snap_tag" >/dev/null 2>&1; then
+            use_squash=0
+            podman commit --quiet "$CONTAINER_NAME" "$snap_tag" >/dev/null
+        fi
+    else
+        podman commit --quiet "$CONTAINER_NAME" "$snap_tag" >/dev/null
+    fi
+
+    if podman container exists "$backup_name" 2>/dev/null; then
+        podman rm -f "$backup_name" >/dev/null 2>&1 || true
+    fi
+    podman rename "$CONTAINER_NAME" "$backup_name" >/dev/null
+    BACKUP_CONTAINER_NAME="$backup_name"
+
+    if run_detached_container "$snap_tag" "$c_base_img"; then
+        BACKUP_CONTAINER_NAME=""
+        podman untag "$snap_tag" >/dev/null 2>&1 || true
+        podman rm -f "$backup_name" >/dev/null 2>&1 || true
+        if [ "$use_squash" -eq 1 ] && [ "${#ancestors[@]}" -gt 0 ]; then
+            cleanup_intermediate_images "$base_id" "$c_base_img" "${ancestors[@]}"
+        elif [ -n "$c_image" ] && [ "$(normalize_img_id "$c_image")" != "$(normalize_img_id "$base_id")" ] && [ "$(normalize_img_id "$c_image")" != "$(normalize_img_id "$c_base_img")" ]; then
+            podman rmi "$c_image" >/dev/null 2>&1 || true
+        fi
+        return 0
+    else
+        local snap_id
+        snap_id="$(podman image inspect --format '{{.Id}}' "$snap_tag" 2>/dev/null || true)"
+        podman rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+        podman rename "$backup_name" "$CONTAINER_NAME" >/dev/null 2>&1 || true
+        BACKUP_CONTAINER_NAME=""
+        podman untag "$snap_tag" >/dev/null 2>&1 || true
+        if [ -n "$snap_id" ] \
+            && [ "$(normalize_img_id "$snap_id")" != "$(normalize_img_id "$c_image")" ] \
+            && [ "$(normalize_img_id "$snap_id")" != "$(normalize_img_id "$base_id")" ] \
+            && [ "$(normalize_img_id "$snap_id")" != "$(normalize_img_id "$c_base_img")" ]; then
+            podman rmi "$snap_id" >/dev/null 2>&1 || true
+        fi
+        return 1
+    fi
+}
+
+if ! podman container exists "$CONTAINER_NAME" 2>/dev/null; then
+    echo "[*] Создание единого контейнера ${CONTAINER_NAME}..."
+    OWN_CONTAINER_RUN=1
+    run_detached_container "$IMAGE_NAME" "$BASE_IMAGE_ID"
+else
+    inspect_out="$(podman container inspect --format '{{.State.Status}}|{{.Image}}|{{index .Config.Labels "ag-isolate.ports"}}|{{index .Config.Labels "ag-isolate.base_image"}}|{{index .Config.Labels "ag-isolate.workspace"}}' "$CONTAINER_NAME" 2>/dev/null || printf 'unknown||||')"
+    IFS='|' read -r c_status c_image c_ports c_base_img c_workspace <<< "$inspect_out"
+    [ -n "$c_base_img" ] || c_base_img="$c_image"
+
+    if [ "$c_status" = "running" ] || [ "$c_status" = "paused" ] || [ "$c_status" = "restarting" ]; then
+        echo "[!] Контейнер ${CONTAINER_NAME} уже открыт в другой сессии." >&2
+        exit 1
+    fi
+
+    if [ -n "$c_base_img" ] && [ -n "$BASE_IMAGE_ID" ] && [ "$(normalize_img_id "$c_base_img")" != "$(normalize_img_id "$BASE_IMAGE_ID")" ]; then
+        echo "[i] Образ ${IMAGE_NAME} был обновлён (чтобы пересоздать единый контейнер: agy-c --reset)"
+    fi
+
+    if [ "$c_workspace" != "$WORK_DIR" ] || [ "$c_ports" != "$DESIRED_PORTS_LABEL" ]; then
+        if [ "$c_workspace" != "$WORK_DIR" ]; then
+            echo "[*] Подключение директории ${WORK_DIR} к контейнеру ${CONTAINER_NAME}..."
+        fi
+        if [ "$c_ports" != "$DESIRED_PORTS_LABEL" ]; then
             if [ -n "$DESIRED_PORTS_LABEL" ]; then
                 echo "[*] Открытие одноразовых портов (${DESIRED_PORTS_LABEL}) на текущий запуск..."
             else
                 echo "[*] Закрытие одноразовых портов прошлой сессии..."
             fi
+        fi
 
-            snap_tag="localhost/ag-isolate-snap-${CONTAINER_NAME}:latest"
-            podman commit --quiet "$CONTAINER_NAME" "$snap_tag" >/dev/null
-            remove_container_and_snapshot "$CONTAINER_NAME" "$BASE_IMAGE_ID"
-            run_detached_container "$snap_tag" "$c_base_img"
-            podman untag "$snap_tag" >/dev/null 2>&1 || true
-        fi
+        OWN_CONTAINER_RUN=1
+        recreate_container_preserving_fs "$c_image" "$c_base_img" "$BASE_IMAGE_ID"
     else
-        if [ "$c_status" != "running" ]; then
-            echo "[*] Запуск контейнера ${CONTAINER_NAME}..."
-            podman start "$CONTAINER_NAME" >/dev/null
-        else
-            echo "[*] Подключение к активному контейнеру ${CONTAINER_NAME}..."
-        fi
+        echo "[*] Запуск контейнера ${CONTAINER_NAME}..."
+        OWN_CONTAINER_RUN=1
+        podman start "$CONTAINER_NAME" >/dev/null
     fi
 fi
+
+warn_legacy_containers
 
 if [ "$#" -eq 0 ]; then
     set -- agy --dangerously-skip-permissions

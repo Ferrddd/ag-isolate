@@ -10,15 +10,47 @@ AG_DIR="${CACHE_DIR}/ag-bypass"
 AG_VER_FILE="${AG_DIR}/.ag_bypass_version"
 BYPASS_CFG_STAMP_FILE="/agy/.bypass_cfg_sha256"
 HOST_CONFIG_DIR="/agy/host-config"
+RUNTIME_BYPASS_CFG="/run/ag-bypass.json"
 RELEASES_LATEST_URL="https://github.com/Ferrddd/ag-bypass/releases/latest"
 UPDATE_TTL="${AGY_UPDATE_TTL:-21600}"
 REMOTE_CHECK_OK=0
 
 export PATH="${SHARED_BIN_DIR}:/root/.local/bin:${PATH}"
 
-if [ -f "${HOST_CONFIG_DIR}/ag-bypass.json" ]; then
-    export AG_CONFIG="${HOST_CONFIG_DIR}/ag-bypass.json"
-fi
+prepare_ag_bypass_config() {
+    local src_cfg=""
+    if [ -f "${HOST_CONFIG_DIR}/ag-bypass.json" ]; then
+        src_cfg="${HOST_CONFIG_DIR}/ag-bypass.json"
+    elif [ -f "${AG_DIR}/config.json" ]; then
+        src_cfg="${AG_DIR}/config.json"
+    fi
+    [ -n "$src_cfg" ] || return 0
+
+    mkdir -p /run
+    local tmp_cfg="${RUNTIME_BYPASS_CFG}.tmp.$$"
+    if python3 -c '
+import json, sys
+src, dst, cache_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(src, encoding="utf-8") as f:
+    data = json.load(f)
+if not isinstance(data, dict):
+    raise ValueError("config must be a JSON object")
+data["max_hosts_ips"] = 1
+if isinstance(data.get("healthcheck"), dict):
+    data["healthcheck"]["max_hosts_ips"] = 1
+if not str(data.get("sni_cache_path") or "").strip():
+    data["sni_cache_path"] = cache_path
+with open(dst, "w", encoding="utf-8") as f:
+    json.dump(data, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+' "$src_cfg" "$tmp_cfg" "${CACHE_DIR}/sni_cache.json" 2>/dev/null; then
+        mv -f "$tmp_cfg" "$RUNTIME_BYPASS_CFG"
+        export AG_CONFIG="$RUNTIME_BYPASS_CFG"
+    else
+        rm -f "$tmp_cfg"
+        export AG_CONFIG="$src_cfg"
+    fi
+}
 
 normalize_ver() {
     local raw="${1:-}"
@@ -234,6 +266,8 @@ ensure_ag_bypass() {
         return 0
     fi
 
+    prepare_ag_bypass_config
+
     local cur_stat patched_stat active_cfg_file cur_cfg_sha saved_cfg_sha
     cur_stat="$(get_bin_stat "$AGY_BIN")"
     patched_stat="$(cat "$AGY_PATCH_STAT_FILE" 2>/dev/null || true)"
@@ -305,6 +339,7 @@ start_background_healthcheck() {
         fi
     fi
 
+    prepare_ag_bypass_config
     local interval_sec
     interval_sec="$(get_healthcheck_interval_sec)"
 
@@ -314,9 +349,7 @@ start_background_healthcheck() {
         while :; do
             sleep "$interval_sec" &
             wait $! || exit 0
-            if [ -f "${HOST_CONFIG_DIR}/ag-bypass.json" ]; then
-                export AG_CONFIG="${HOST_CONFIG_DIR}/ag-bypass.json"
-            fi
+            prepare_ag_bypass_config
             (cd "$AG_DIR" && ./ag check -q) || true
         done
     ) &
@@ -370,6 +403,29 @@ init_container() {
     start_background_healthcheck
 }
 
+get_boot_token() {
+    local ctime="" start_ticks=""
+    ctime="$(stat -c '%.9Y' /proc/1 2>/dev/null || stat -c '%Y' /proc/1 2>/dev/null || true)"
+    start_ticks="$(sed -n 's/.*) //p' /proc/1/stat 2>/dev/null | awk '{print $20}' 2>/dev/null || true)"
+    if [ -n "$ctime" ] || [ -n "$start_ticks" ]; then
+        printf '%s:%s' "$ctime" "$start_ticks"
+    fi
+}
+
+cleanup_stale_runtime() {
+    local cur_sid="${AGY_SESSION_ID:-}" f
+    rm -f /run/agy-healthcheck.pid "$RUNTIME_BYPASS_CFG"
+    if [ -d /run/agy-sessions ]; then
+        for f in /run/agy-sessions/*; do
+            [ -e "$f" ] || continue
+            if [ -n "$cur_sid" ] && [ "$f" = "/run/agy-sessions/${cur_sid}" ]; then
+                continue
+            fi
+            rm -f "$f"
+        done
+    fi
+}
+
 if [ "$#" -eq 0 ]; then
     set -- agy --dangerously-skip-permissions
 fi
@@ -382,11 +438,17 @@ fi
 mkdir -p /run
 exec 9>/run/agy-init.lock
 flock 9
-if [ "${AGY_FORCE_UPDATE:-0}" = "1" ] || [ ! -f /run/agy-initialized ]; then
+boot_token="$(get_boot_token)"
+cur_boot_token="$(cat /run/agy-initialized 2>/dev/null || true)"
+if [ -z "$boot_token" ] || [ "$cur_boot_token" != "$boot_token" ]; then
+    cleanup_stale_runtime
     init_container
-    touch /run/agy-initialized
+    printf '%s\n' "${boot_token:-1}" > /run/agy-initialized
+elif [ "${AGY_FORCE_UPDATE:-0}" = "1" ]; then
+    init_container
 else
     setup_host_git_and_ssh
+    prepare_ag_bypass_config
 fi
 flock -u 9
 exec 9>&-
