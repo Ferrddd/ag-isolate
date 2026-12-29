@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+ORIG_ARGS=("$@")
+AG_ISOLATE_VERSION="v1.3.2"
+ISOLATE_REPO_URL="https://github.com/Ferrddd/ag-isolate"
+
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ag-isolate"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ag-isolate"
 AGY_AGENT_HOME="${DATA_DIR}/home"
@@ -27,7 +31,7 @@ load_settings_conf() {
             val="${val%\'}"
         fi
         case "$key" in
-            AGY_IMAGE|AGY_CONTAINER_NAME|AGY_MEMORY|AGY_CPUS|AGY_PIDS_LIMIT|AGY_UPDATE_TTL)
+            AGY_IMAGE|AGY_CONTAINER_NAME|AGY_MEMORY|AGY_CPUS|AGY_PIDS_LIMIT|AGY_UPDATE_TTL|AGY_NO_UPDATE_CHECK)
                 if [ -z "${!key:-}" ]; then
                     printf -v "$key" '%s' "$val"
                 fi
@@ -44,6 +48,10 @@ MEMORY_LIMIT="${AGY_MEMORY:-8g}"
 CPU_LIMIT="${AGY_CPUS:-4}"
 PIDS_LIMIT="${AGY_PIDS_LIMIT:-500}"
 UPDATE_TTL="${AGY_UPDATE_TTL:-21600}"
+case "${AGY_NO_UPDATE_CHECK:-0}" in
+    1|true|TRUE|yes|YES|on|ON) NO_UPDATE_CHECK=1 ;;
+    *) NO_UPDATE_CHECK=0 ;;
+esac
 LOCK_DIR="${DATA_DIR}/.agy-c.lock"
 
 usage() {
@@ -61,11 +69,13 @@ Podman (agy-main), подключая к нему только текущую р
                     Примеры: -p 3000, -p 8080:3000 (по умолчанию бинд на 127.0.0.1)
   --setup-ssh       Сгенерировать изолированный SSH-ключ агента и выйти
   --reset           Пересоздать единый контейнер с чистого образа
-  --update          Принудительно проверить обновления ag-bypass и Antigravity CLI
+  --update          Проверить обновления ag-isolate, ag-bypass и Antigravity CLI
+  --no-update-check Пропустить проверку обновлений ag-isolate при запуске
   --remove          Удалить сохранённый контейнер ag-isolate и выйти
   --list            Показать сохранённые контейнеры ag-isolate
   --prune           Удалить старые/лишние остановленные контейнеры ag-isolate и выйти
   --uninstall       Полностью удалить ag-isolate (контейнеры, образ, тома и лаунчер)
+  -V, --version     Показать версию ag-isolate
   -h, --help        Показать эту справку
 
 Конфигурация на хосте:
@@ -531,6 +541,224 @@ maybe_prompt_agent_ssh() {
     esac
 }
 
+parse_semver_core() {
+    local raw="${1:-}" clean core pre
+    clean="${raw#v}"
+    clean="${clean#V}"
+    core="${clean%%-*}"
+    pre=""
+    if [[ "$clean" == *-* ]]; then
+        pre="${clean#*-}"
+    fi
+    printf '%s|%s' "$core" "$pre"
+}
+
+is_newer_version() {
+    local remote="${1:-}" current="${2:-$AG_ISOLATE_VERSION}"
+    local semver_re='^[vV]?[0-9]+(\.[0-9]+)+([.-][0-9A-Za-z.-]+)?$'
+    [[ "$remote" =~ $semver_re ]] || return 1
+    [[ "$current" =~ $semver_re ]] || return 1
+
+    local r_parsed c_parsed r_core r_pre c_core c_pre
+    r_parsed="$(parse_semver_core "$remote")"
+    c_parsed="$(parse_semver_core "$current")"
+    r_core="${r_parsed%%|*}"
+    r_pre="${r_parsed#*|}"
+    c_core="${c_parsed%%|*}"
+    c_pre="${c_parsed#*|}"
+
+    local -a r_parts c_parts
+    IFS='.' read -r -a r_parts <<< "$r_core"
+    IFS='.' read -r -a c_parts <<< "$c_core"
+    local max_len="${#r_parts[@]}"
+    [ "${#c_parts[@]}" -gt "$max_len" ] && max_len="${#c_parts[@]}"
+
+    local i rv cv
+    for ((i = 0; i < max_len; i++)); do
+        rv="${r_parts[i]:-0}"
+        cv="${c_parts[i]:-0}"
+        [[ "$rv" =~ ^[0-9]+$ ]] || return 1
+        [[ "$cv" =~ ^[0-9]+$ ]] || return 1
+        if (( 10#$rv > 10#$cv )); then
+            return 0
+        elif (( 10#$rv < 10#$cv )); then
+            return 1
+        fi
+    done
+
+    if [ -z "$r_pre" ] && [ -n "$c_pre" ]; then
+        return 0
+    fi
+    if [ -n "$r_pre" ] && [ -z "$c_pre" ]; then
+        return 1
+    fi
+    if [ -z "$r_pre" ] && [ -z "$c_pre" ]; then
+        return 1
+    fi
+
+    local -a rp_parts cp_parts
+    IFS='.' read -r -a rp_parts <<< "$r_pre"
+    IFS='.' read -r -a cp_parts <<< "$c_pre"
+    local pmax="${#rp_parts[@]}"
+    [ "${#cp_parts[@]}" -gt "$pmax" ] && pmax="${#cp_parts[@]}"
+    local rt ct
+    for ((i = 0; i < pmax; i++)); do
+        rt="${rp_parts[i]:-}"
+        ct="${cp_parts[i]:-}"
+        if [ -z "$rt" ] && [ -n "$ct" ]; then
+            return 1
+        elif [ -n "$rt" ] && [ -z "$ct" ]; then
+            return 0
+        fi
+        if [[ "$rt" =~ ^[0-9]+$ ]] && [[ "$ct" =~ ^[0-9]+$ ]]; then
+            if (( 10#$rt > 10#$ct )); then
+                return 0
+            elif (( 10#$rt < 10#$ct )); then
+                return 1
+            fi
+        elif [[ "$rt" =~ ^[0-9]+$ ]]; then
+            return 1
+        elif [[ "$ct" =~ ^[0-9]+$ ]]; then
+            return 0
+        elif [[ "$rt" > "$ct" ]]; then
+            return 0
+        elif [[ "$rt" < "$ct" ]]; then
+            return 1
+        fi
+    done
+    return 1
+}
+
+fetch_latest_isolate_version() {
+    command -v curl >/dev/null 2>&1 || return 1
+    local effective_url tag
+    effective_url="$(curl -fsSLI --connect-timeout 2 --max-time 4 -o /dev/null -w '%{url_effective}' "${ISOLATE_REPO_URL}/releases/latest" 2>/dev/null || true)"
+    case "$effective_url" in
+        */releases/tag/*) ;;
+        *) return 1 ;;
+    esac
+    tag="${effective_url%/}"
+    tag="${tag##*/}"
+    if [[ "$tag" =~ ^[vV]?[0-9]+(\.[0-9]+)+([.-][0-9A-Za-z.-]+)?$ ]]; then
+        printf '%s' "$tag"
+        return 0
+    fi
+    return 1
+}
+
+should_check_isolate_update() {
+    if [ "${FORCE_UPDATE:-0}" -eq 1 ]; then
+        return 0
+    fi
+    local stamp_file="${DATA_DIR}/.last_isolate_update_check"
+    [ -f "$stamp_file" ] || return 0
+    local last_ts now
+    last_ts="$(tr -d '[:space:]' < "$stamp_file" 2>/dev/null || printf '0')"
+    [[ "$last_ts" =~ ^[0-9]+$ ]] || return 0
+    [[ "$UPDATE_TTL" =~ ^[0-9]+$ ]] || return 0
+    now="$(date +%s)"
+    [ $((now - last_ts)) -ge "$UPDATE_TTL" ]
+}
+
+download_and_apply_isolate_update() {
+    local tag="$1" tmp_dir="" archive="" extracted_root="" child="" rc=0
+    local asset_url="${ISOLATE_REPO_URL}/releases/download/${tag}/ag-isolate.tar.gz"
+    local src_url="${ISOLATE_REPO_URL}/archive/refs/tags/${tag}.tar.gz"
+
+    if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
+        echo "[!] Для обновления ag-isolate требуются утилиты curl и tar." >&2
+        return 1
+    fi
+
+    tmp_dir="$(mktemp -d)" || return 1
+    archive="${tmp_dir}/ag-isolate.tar.gz"
+
+    echo "[*] Скачивание ag-isolate ${tag}..."
+    if ! curl -fL --progress-bar --connect-timeout 10 --max-time 60 "$asset_url" -o "$archive"; then
+        echo "[i] Релизный архив недоступен, пробую архив исходников ${tag}..."
+        if ! curl -fL --progress-bar --connect-timeout 10 --max-time 60 "$src_url" -o "$archive"; then
+            rm -rf "$tmp_dir"
+            return 1
+        fi
+    fi
+
+    mkdir -p "${tmp_dir}/extract"
+    if ! tar -xzf "$archive" -C "${tmp_dir}/extract"; then
+        echo "[!] Не удалось распаковать архив ag-isolate ${tag}." >&2
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+
+    if [ -f "${tmp_dir}/extract/install.sh" ] && [ -f "${tmp_dir}/extract/src/agy-c" ]; then
+        extracted_root="${tmp_dir}/extract"
+    else
+        for child in "${tmp_dir}/extract"/*; do
+            if [ -d "$child" ] && [ -f "${child}/install.sh" ] && [ -f "${child}/src/agy-c" ]; then
+                extracted_root="$child"
+                break
+            fi
+        done
+    fi
+
+    if [ -z "$extracted_root" ]; then
+        echo "[!] В архиве ${tag} не найдены install.sh и src/agy-c." >&2
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+
+    chmod +x "${extracted_root}/install.sh"
+    echo "[*] Запуск install.sh из ${tag}..."
+    (cd "$extracted_root" && bash ./install.sh) || rc=$?
+    rm -rf "$tmp_dir"
+    return "$rc"
+}
+
+maybe_prompt_isolate_update() {
+    [ "${NO_UPDATE_CHECK:-0}" -eq 0 ] || return 0
+    [ -t 0 ] && [ -t 1 ] || return 0
+    should_check_isolate_update || return 0
+
+    local latest=""
+    if ! latest="$(fetch_latest_isolate_version)"; then
+        if [ "${FORCE_UPDATE:-0}" -eq 1 ]; then
+            echo "[WARN] Не удалось проверить обновления ag-isolate."
+        fi
+        return 0
+    fi
+
+    mkdir -p "$DATA_DIR"
+    chmod 700 "$DATA_DIR" 2>/dev/null || true
+    date +%s > "${DATA_DIR}/.last_isolate_update_check" 2>/dev/null || true
+
+    if is_newer_version "$latest" "$AG_ISOLATE_VERSION"; then
+        echo ""
+        echo "[*] Доступна новая версия ag-isolate: ${latest} (текущая: ${AG_ISOLATE_VERSION})"
+        echo "    Настройки (${CONFIG_DIR}) и данные (${DATA_DIR}) будут сохранены."
+        local upd_ans=""
+        if ! read -r -p "    Обновить ag-isolate сейчас? [y/N] " upd_ans; then
+            echo ""
+            echo "    Продолжаем на текущей версии (${AG_ISOLATE_VERSION})."
+            return 0
+        fi
+        case "${upd_ans:-N}" in
+            [Yy]*|[Дд]*)
+                if download_and_apply_isolate_update "$latest"; then
+                    echo "[✓] ag-isolate обновлён до ${latest}. Перезапуск..."
+                    exec "${HOME}/.local/bin/agy-c" --no-update-check "${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}"
+                else
+                    echo "[WARN] Не удалось обновить ag-isolate до ${latest}. Продолжаем на ${AG_ISOLATE_VERSION}."
+                fi
+                ;;
+            *)
+                echo "    Продолжаем на текущей версии (${AG_ISOLATE_VERSION})."
+                ;;
+        esac
+    elif [ "${FORCE_UPDATE:-0}" -eq 1 ]; then
+        echo "[i] ag-isolate актуален (${AG_ISOLATE_VERSION})."
+    fi
+    return 0
+}
+
 run_uninstall() {
     local launcher_path="${HOME}/.local/bin/agy-c"
     local confirm_ans="" wipe_ans="" wipe_data=0
@@ -650,6 +878,10 @@ RAW_PORTS=()
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        -V|--version)
+            echo "ag-isolate ${AG_ISOLATE_VERSION}"
+            exit 0
+            ;;
         -h|--help)
             usage
             exit 0
@@ -680,6 +912,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --update)
             FORCE_UPDATE=1
+            shift
+            ;;
+        --no-update-check)
+            NO_UPDATE_CHECK=1
             shift
             ;;
         --remove)
@@ -819,6 +1055,8 @@ esac
 if ! check_no_active_session 0; then
     exit 1
 fi
+
+maybe_prompt_isolate_update
 
 PROMPT="[Y/n]"
 DEFAULT="Y"

@@ -113,12 +113,14 @@ agy-c -p 8080:3000 -p 5173  # Проброс нескольких портов �
 agy-c bash                  # Открыть оболочку bash в едином контейнере (если он не открыт в другой сессии)
 agy-c agy --help            # Вызвать agy с произвольными параметрами
 agy-c --setup-ssh           # Сгенерировать отдельный изолированный SSH-ключ для агента
-agy-c --update              # Принудительно проверить обновления ag-bypass и Antigravity CLI
+agy-c --update              # Проверить обновления ag-isolate, ag-bypass и Antigravity CLI
+agy-c --no-update-check     # Пропустить проверку обновлений ag-isolate при запуске
 agy-c --reset               # Пересоздать единый контейнер с чистого образа
 agy-c --remove              # Удалить сохранённый единый контейнер
 agy-c --list                # Показать сохранённые контейнеры ag-isolate и их порты
 agy-c --prune               # Удалить старые/лишние остановленные контейнеры ag-isolate
 agy-c --uninstall           # Полностью удалить ag-isolate (контейнеры, образ, тома, лаунчер)
+agy-c --version             # Показать версию ag-isolate
 agy-c --help                # Показать справку
 ```
 
@@ -130,7 +132,7 @@ agy-c --help                # Показать справку
 Все файлы настроек хранятся на хосте в `~/.config/ag-isolate/` и применяются **без пересборки образа**:
 
 * **`~/.config/ag-isolate/ag-bypass.json`** — список SNI-узлов (`nodes`), серверов SmartDNS/DoH/DoT (`smart_dns`) и интервал фоновой проверки (`healthcheck.interval_minutes`). При изменении этого файла на хосте следующий запуск `agy-c` автоматически применит новые узлы.
-* **`~/.config/ag-isolate/settings.conf`** — глобальные параметры и лимиты по умолчанию (`AGY_CONTAINER_NAME`, `AGY_MEMORY`, `AGY_CPUS`, `AGY_PIDS_LIMIT`, `AGY_UPDATE_TTL`).
+* **`~/.config/ag-isolate/settings.conf`** — глобальные параметры и лимиты по умолчанию (`AGY_CONTAINER_NAME`, `AGY_MEMORY`, `AGY_CPUS`, `AGY_PIDS_LIMIT`, `AGY_UPDATE_TTL`, `AGY_NO_UPDATE_CHECK=1`).
 * **`~/.config/ag-isolate/ssh/id_ed25519`** — изолированный SSH-ключ агента. При запуске `agy-c` предложит сгенерировать его (с вариантами *«Да»*, *«Не сейчас»* и *«Больше не предлагать»*) и выведет готовый публичный `.pub` ключ для добавления на GitHub.
 
 ---

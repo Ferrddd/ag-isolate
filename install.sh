@@ -140,6 +140,7 @@ if [ ! -f "$CONFIG_DIR/settings.conf" ]; then
 # AGY_CPUS=4
 # AGY_PIDS_LIMIT=500
 # AGY_UPDATE_TTL=21600
+# AGY_NO_UPDATE_CHECK=0
 EOF
     )
     echo "[✓] Создан файл настроек: $CONFIG_DIR/settings.conf"
