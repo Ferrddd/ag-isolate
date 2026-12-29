@@ -16,9 +16,9 @@ apt-get install -y --no-install-recommends \
     python3 \
     sudo
 
-curl -fsSL --connect-timeout 15 --retry 3 https://antigravity.google/cli/install.sh | bash
+# Antigravity CLI (agy) устанавливается при первом запуске контейнера в entrypoint.sh
+# уже после инициализации ag-bypass (чтобы сборка образа не падала из-за геоблока antigravity.google).
 mkdir -p /agy/image
-mv -f /root/.local/bin/agy /agy/image/agy
 
 cat >/etc/agy-gitignore <<'EOF'
 id_ed25519

@@ -12,6 +12,8 @@ BYPASS_CFG_STAMP_FILE="/agy/.bypass_cfg_sha256"
 HOST_CONFIG_DIR="/agy/host-config"
 RUNTIME_BYPASS_CFG="/run/ag-bypass.json"
 RELEASES_LATEST_URL="https://github.com/Ferrddd/ag-bypass/releases/latest"
+AGY_INSTALL_HOST="antigravity.google"
+AGY_INSTALL_URL="https://antigravity.google/cli/install.sh"
 UPDATE_TTL="${AGY_UPDATE_TTL:-21600}"
 REMOTE_CHECK_OK=0
 
@@ -239,15 +241,403 @@ update_ag_bypass() {
     fi
 }
 
+clear_antigravity_install_hosts() {
+    [ -f /etc/hosts ] || return 0
+    python3 -c '
+import errno, os, re
+from pathlib import Path
+
+p = Path("/etc/hosts")
+try:
+    real_p = p.resolve()
+    raw = real_p.read_text(encoding="utf-8")
+except Exception:
+    raise SystemExit(0)
+
+cleaned = re.sub(
+    r"(?m)^# BEGIN AG_INSTALL_BYPASS\n(?:.*?\n)?# END AG_INSTALL_BYPASS\n?",
+    "",
+    raw,
+    flags=re.DOTALL,
+)
+cleaned = re.sub(r"(?m)^# (?:BEGIN|END) AG_INSTALL_BYPASS\r?\n?", "", cleaned)
+if cleaned == raw:
+    raise SystemExit(0)
+
+if cleaned and not cleaned.endswith("\n"):
+    cleaned += "\n"
+
+st = real_p.stat()
+tmp = real_p.with_name(f"{real_p.name}.{os.getpid()}.tmp")
+try:
+    try:
+        tmp.write_text(cleaned, encoding="utf-8")
+        try:
+            os.chmod(tmp, st.st_mode & 0o7777)
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except Exception:
+            pass
+        os.replace(tmp, real_p)
+    except OSError as e:
+        if e.errno in (errno.EBUSY, errno.EXDEV, errno.EPERM, errno.EACCES, errno.EROFS):
+            real_p.write_text(cleaned, encoding="utf-8")
+            try:
+                os.chmod(real_p, st.st_mode & 0o7777)
+                os.chown(real_p, st.st_uid, st.st_gid)
+            except Exception:
+                pass
+        else:
+            raise
+finally:
+    if tmp.exists():
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+' 2>/dev/null || true
+}
+
+set_antigravity_install_hosts() {
+    local ip="${1:-}" host="${2:-$AGY_INSTALL_HOST}"
+    [ -n "$ip" ] && [ -n "$host" ] && [ -f /etc/hosts ] || return 1
+    python3 -c '
+import errno, os, re, sys
+from pathlib import Path
+
+ip, host = sys.argv[1].strip(), sys.argv[2].strip()
+if not ip or not host:
+    raise SystemExit(1)
+
+p = Path("/etc/hosts")
+real_p = p.resolve()
+raw = real_p.read_text(encoding="utf-8")
+cleaned = re.sub(
+    r"(?m)^# BEGIN AG_INSTALL_BYPASS\n(?:.*?\n)?# END AG_INSTALL_BYPASS\n?",
+    "",
+    raw,
+    flags=re.DOTALL,
+)
+cleaned = re.sub(r"(?m)^# (?:BEGIN|END) AG_INSTALL_BYPASS\r?\n?", "", cleaned)
+block = f"# BEGIN AG_INSTALL_BYPASS\n{ip}\t{host}\n# END AG_INSTALL_BYPASS\n"
+
+m = re.search(r"(?m)^# BEGIN AG_BYPASS\b", cleaned)
+if m:
+    idx = m.start()
+    prefix = cleaned[:idx]
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    updated = prefix + block + cleaned[idx:]
+else:
+    if cleaned and not cleaned.endswith("\n"):
+        cleaned += "\n"
+    updated = cleaned + block
+
+st = real_p.stat()
+tmp = real_p.with_name(f"{real_p.name}.{os.getpid()}.tmp")
+try:
+    try:
+        tmp.write_text(updated, encoding="utf-8")
+        try:
+            os.chmod(tmp, st.st_mode & 0o7777)
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except Exception:
+            pass
+        os.replace(tmp, real_p)
+    except OSError as e:
+        if e.errno in (errno.EBUSY, errno.EXDEV, errno.EPERM, errno.EACCES, errno.EROFS):
+            real_p.write_text(updated, encoding="utf-8")
+            try:
+                os.chmod(real_p, st.st_mode & 0o7777)
+                os.chown(real_p, st.st_uid, st.st_gid)
+            except Exception:
+                pass
+        else:
+            raise
+finally:
+    if tmp.exists():
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+' "$ip" "$host" 2>/dev/null
+}
+
+resolve_antigravity_sni_ips() {
+    prepare_ag_bypass_config
+    python3 -c '
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import http.client
+import os
+import socket
+import ssl
+import sys
+import time
+import urllib.parse
+
+ag_dir, cfg_path, target_host, install_url = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+BLOCK_REDIRECT_MARKERS = (
+    "/sorry", "unsupported", "unavailable", "not-available", "blocked", "region",
+)
+BLOCK_BODY_MARKERS = (
+    "not available in your country",
+    "user location is not supported",
+    "failed_precondition",
+    "region is not supported",
+    "access denied",
+    "cloudflare",
+    "ddos-guard",
+)
+SCRIPT_MARKERS = ("curl", "agy", "install", "download", "sh")
+
+
+class _SNIHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port=None, timeout=4.0, connect_ip=None):
+        super().__init__(host, port=port, timeout=timeout)
+        self._connect_ip = connect_ip
+
+    def connect(self):
+        target = (self._connect_ip or self.host, self.port)
+        self.sock = socket.create_connection(target, self.timeout, self.source_address)
+        if getattr(self, "_tunnel_host", None):
+            self._tunnel()
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        self.sock = ctx.wrap_socket(self.sock, server_hostname=self.host)
+
+
+def probe_install(connect_ip, timeout=4.0):
+    cur_url = install_url
+    t0 = time.monotonic()
+    for _ in range(6):
+        parsed = urllib.parse.urlsplit(cur_url)
+        if parsed.scheme.lower() != "https" or not parsed.hostname:
+            return False, 0.0
+        host = parsed.hostname
+        port = parsed.port or 443
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        pin_ip = connect_ip if host.lower() == target_host.lower() else None
+        conn = None
+        try:
+            conn = _SNIHTTPSConnection(host, port=port, timeout=timeout, connect_ip=pin_ip)
+            conn.request(
+                "GET",
+                path,
+                headers={
+                    "Host": host,
+                    "User-Agent": "ag-isolate/1.3",
+                    "Accept": "text/plain, */*",
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+            status = resp.status
+            if status in (301, 302, 303, 307, 308):
+                loc = resp.getheader("Location") or ""
+                if not loc:
+                    return False, 0.0
+                next_url = urllib.parse.urljoin(cur_url, loc)
+                next_lower = next_url.lower()
+                if any(m in next_lower for m in BLOCK_REDIRECT_MARKERS):
+                    return False, 0.0
+                cur_url = next_url
+                continue
+            if status != 200:
+                return False, 0.0
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            if "text/html" in ctype:
+                return False, 0.0
+            raw = resp.read(65536)
+            lat = (time.monotonic() - t0) * 1000.0
+            body = raw.decode("utf-8", errors="replace")
+            body_stripped = body.lstrip()
+            body_lower = body_stripped.lower()
+            if body_lower.startswith(("<!doctype", "<html")):
+                return False, 0.0
+            if any(m in body_lower for m in BLOCK_BODY_MARKERS):
+                return False, 0.0
+            if body_stripped.startswith("#!") or (
+                "antigravity" in body_lower and any(tok in body_lower for tok in SCRIPT_MARKERS)
+            ):
+                return True, lat
+            return False, 0.0
+        except Exception:
+            return False, 0.0
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return False, 0.0
+
+
+ok, _ = probe_install(None, timeout=4.0)
+if ok:
+    print("DIRECT")
+    raise SystemExit(0)
+
+if not os.path.isdir(ag_dir):
+    raise SystemExit(1)
+
+sys.path.insert(0, ag_dir)
+try:
+    from core import network, system
+    from core.config import Config
+except Exception:
+    raise SystemExit(1)
+
+try:
+    cfg = Config(cfg_path if cfg_path and os.path.isfile(cfg_path) else None)
+except Exception:
+    raise SystemExit(1)
+
+raw_cands = []
+try:
+    for ip, _ in system.get_active_entries():
+        raw_cands.append(ip)
+except Exception:
+    pass
+
+try:
+    dns_cands, _ = network.get_candidate_ips(cfg, target_host)
+    raw_cands.extend(dns_cands)
+except Exception:
+    pass
+
+cands, _ = network.filter_non_google_ips(raw_cands)
+if not cands:
+    raise SystemExit(1)
+
+try:
+    timeout = max(float(getattr(cfg, "check_timeout", 2.5) or 2.5), 4.0)
+except Exception:
+    timeout = 4.0
+
+working = []
+with ThreadPoolExecutor(max_workers=min(len(cands), 20)) as ex:
+    futs = {ex.submit(probe_install, ip, timeout): ip for ip in cands}
+    for fut in as_completed(futs):
+        ip = futs[fut]
+        try:
+            res_ok, lat = fut.result()
+        except Exception:
+            res_ok, lat = False, 0.0
+        if res_ok:
+            working.append((ip, lat))
+
+if not working:
+    raise SystemExit(1)
+
+working.sort(key=lambda item: item[1])
+try:
+    cache_path = getattr(cfg, "sni_cache_path", None)
+    if cache_path:
+        network.record_sni_cache(
+            cache_path,
+            {ip: ["verified"] for ip, _ in working},
+            domain=target_host,
+            mark_ok=True,
+        )
+except Exception:
+    pass
+
+for ip, _ in working[:5]:
+    print(ip)
+' "$AG_DIR" "${AG_CONFIG:-${AG_DIR}/config.json}" "$AGY_INSTALL_HOST" "$AGY_INSTALL_URL"
+}
+
+install_agy() {
+    mkdir -p "$SHARED_BIN_DIR"
+    prepare_ag_bypass_config
+
+    local routes=() route=""
+    while IFS= read -r route; do
+        [ -n "$route" ] && routes+=("$route")
+    done < <(resolve_antigravity_sni_ips 2>/dev/null || true)
+
+    if [ "${#routes[@]}" -eq 0 ]; then
+        echo "[WARN] Не найден рабочий SNI-узел для ${AGY_INSTALL_HOST}, попытка прямой установки..."
+        routes=("DIRECT")
+    fi
+
+    trap 'clear_antigravity_install_hosts || true' INT TERM
+    local installed=0
+    for route in "${routes[@]}"; do
+        rm -f /root/.local/bin/agy
+        if [ "$route" = "DIRECT" ]; then
+            echo "[*] Установка Antigravity CLI (прямое подключение к ${AGY_INSTALL_HOST})..."
+            if curl -fsSL --connect-timeout 15 --retry 2 "$AGY_INSTALL_URL" | bash; then
+                installed=1
+            fi
+        else
+            echo "[*] Установка Antigravity CLI через SNI ${route} (${AGY_INSTALL_HOST})..."
+            if set_antigravity_install_hosts "$route" "$AGY_INSTALL_HOST"; then
+                if curl -fsSL --connect-timeout 15 --retry 2 "$AGY_INSTALL_URL" | bash; then
+                    installed=1
+                fi
+                clear_antigravity_install_hosts || true
+            else
+                echo "[WARN] Не удалось обновить /etc/hosts для временного маршрута ${route}."
+            fi
+        fi
+
+        if [ "$installed" -eq 1 ]; then
+            local src_bin="/root/.local/bin/agy"
+            [ -x "$src_bin" ] || src_bin="$(type -P agy 2>/dev/null || true)"
+            if [ -n "$src_bin" ] && [ -x "$src_bin" ]; then
+                if [ "$src_bin" != "$AGY_BIN" ]; then
+                    local tmp_agy
+                    tmp_agy="$(mktemp "${SHARED_BIN_DIR}/.agy.XXXXXX")"
+                    cp -f "$src_bin" "$tmp_agy"
+                    chmod 755 "$tmp_agy"
+                    mv -f "$tmp_agy" "$AGY_BIN"
+                    rm -f "$src_bin"
+                fi
+                rm -f "$AGY_VER_FILE" "$AGY_PATCH_STAT_FILE"
+                local new_ver
+                new_ver="$(read_bin_version "$AGY_BIN" "$AGY_VER_FILE")"
+                REMOTE_CHECK_OK=1
+                trap - INT TERM
+                echo "[✓] Antigravity CLI (${new_ver:-установлен}) готов."
+                return 0
+            fi
+            installed=0
+        fi
+    done
+
+    clear_antigravity_install_hosts || true
+    trap - INT TERM
+    echo "[!] Не удалось установить Antigravity CLI с ${AGY_INSTALL_URL}." >&2
+    echo "    Проверьте список SNI/DNS в ~/.config/ag-isolate/ag-bypass.json и повторите запуск." >&2
+    return 1
+}
+
 update_agy() {
     [ -x "$AGY_BIN" ] || return 1
-    local cur_ver pre_stat post_stat new_ver
+    local cur_ver pre_stat post_stat new_ver routes_first="" used_bypass=0
     cur_ver="$(read_bin_version "$AGY_BIN" "$AGY_VER_FILE")"
     echo "[*] Проверка обновлений Antigravity CLI (текущая: ${cur_ver:-unknown})..."
+
+    routes_first="$(resolve_antigravity_sni_ips 2>/dev/null | head -n1 || true)"
+    if [ -n "$routes_first" ] && [ "$routes_first" != "DIRECT" ]; then
+        if set_antigravity_install_hosts "$routes_first" "$AGY_INSTALL_HOST"; then
+            used_bypass=1
+            trap 'clear_antigravity_install_hosts || true' INT TERM
+        fi
+    fi
 
     pre_stat="$(get_bin_stat "$AGY_BIN")"
     "$AGY_BIN" update || true
     post_stat="$(get_bin_stat "$AGY_BIN")"
+
+    if [ "$used_bypass" -eq 1 ]; then
+        clear_antigravity_install_hosts || true
+        trap - INT TERM
+    fi
 
     if [ -n "$post_stat" ] && [ "$pre_stat" != "$post_stat" ]; then
         REMOTE_CHECK_OK=1
@@ -380,14 +770,26 @@ init_container() {
     exec 8>"${CACHE_DIR}/.shared.lock"
     flock 8
     init_shared_runtime
-    if should_check_updates; then
-        update_ag_bypass || true
-        ensure_ag_bypass 0
-        if update_agy; then
-            echo "[*] Повторный патч обновлённого Antigravity CLI..."
-            ensure_ag_bypass 1
+    local need_install_agy=0 do_updates=0
+    [ ! -x "$AGY_BIN" ] && need_install_agy=1
+    should_check_updates && do_updates=1
+    if [ "$do_updates" -eq 1 ] || [ "$need_install_agy" -eq 1 ]; then
+        if [ "$do_updates" -eq 1 ]; then
+            update_ag_bypass || true
         fi
-        if [ "$REMOTE_CHECK_OK" -eq 1 ]; then
+        ensure_ag_bypass 0
+        if [ ! -x "$AGY_BIN" ]; then
+            if install_agy; then
+                echo "[*] Патч установленного Antigravity CLI..."
+                ensure_ag_bypass 1
+            fi
+        elif [ "$do_updates" -eq 1 ]; then
+            if update_agy; then
+                echo "[*] Повторный патч обновлённого Antigravity CLI..."
+                ensure_ag_bypass 1
+            fi
+        fi
+        if [ "$do_updates" -eq 1 ] && [ "$REMOTE_CHECK_OK" -eq 1 ]; then
             mark_updates_checked
         fi
     else
@@ -414,6 +816,7 @@ get_boot_token() {
 
 cleanup_stale_runtime() {
     local cur_sid="${AGY_SESSION_ID:-}" f
+    clear_antigravity_install_hosts || true
     rm -f /run/agy-healthcheck.pid "$RUNTIME_BYPASS_CFG"
     if [ -d /run/agy-sessions ]; then
         for f in /run/agy-sessions/*; do

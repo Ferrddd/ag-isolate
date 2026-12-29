@@ -65,6 +65,7 @@ Podman (agy-main), подключая к нему только текущую р
   --remove          Удалить сохранённый контейнер ag-isolate и выйти
   --list            Показать сохранённые контейнеры ag-isolate
   --prune           Удалить старые/лишние остановленные контейнеры ag-isolate и выйти
+  --uninstall       Полностью удалить ag-isolate (контейнеры, образ, тома и лаунчер)
   -h, --help        Показать эту справку
 
 Конфигурация на хосте:
@@ -179,27 +180,35 @@ cleanup_intermediate_images() {
     done
 }
 
+cleanup_dangling_isolate_images() {
+    local img_id=""
+    while IFS= read -r img_id; do
+        [ -n "$img_id" ] || continue
+        podman rmi "$img_id" >/dev/null 2>&1 || true
+    done < <(podman images --filter "dangling=true" --filter "label=ag-isolate.image=true" --format '{{.ID}}' 2>/dev/null || true)
+}
+
 remove_container_and_snapshot() {
     local cname="$1" base_id="${2:-}"
     [ -n "$base_id" ] || base_id="$(podman image inspect --format '{{.Id}}' "$IMAGE_NAME" 2>/dev/null || true)"
-    local meta c_img c_base c_img_norm base_norm c_base_norm
-    meta="$(podman container inspect --format '{{.Image}}|{{index .Config.Labels "ag-isolate.base_image"}}' "$cname" 2>/dev/null || printf '|')"
-    IFS='|' read -r c_img c_base <<< "$meta"
+    local meta c_img c_img_norm base_norm
+    meta="$(podman container inspect --format '{{.Image}}' "$cname" 2>/dev/null || true)"
+    c_img="$meta"
     c_img_norm="$(normalize_img_id "$c_img")"
     base_norm="$(normalize_img_id "$base_id")"
-    c_base_norm="$(normalize_img_id "$c_base")"
     local ancestors=() line
-    if [ -n "$c_img_norm" ] && [ "$c_img_norm" != "$base_norm" ] && [ "$c_img_norm" != "$c_base_norm" ]; then
+    if [ -n "$c_img_norm" ] && [ "$c_img_norm" != "$base_norm" ]; then
         while IFS= read -r line; do
             [ -n "$line" ] && ancestors+=("$line")
         done < <(collect_ancestor_images "$c_img")
     fi
     podman rm -f "$cname" >/dev/null
     if [ "${#ancestors[@]}" -gt 0 ]; then
-        cleanup_intermediate_images "$base_id" "$c_base" "${ancestors[@]}"
-    elif [ -n "$c_img_norm" ] && [ "$c_img_norm" != "$base_norm" ] && [ "$c_img_norm" != "$c_base_norm" ]; then
+        cleanup_intermediate_images "$base_id" "" "${ancestors[@]}"
+    elif [ -n "$c_img_norm" ] && [ "$c_img_norm" != "$base_norm" ]; then
         podman rmi "$c_img" >/dev/null 2>&1 || true
     fi
+    cleanup_dangling_isolate_images
 }
 
 LOCK_PID=""
@@ -522,6 +531,118 @@ maybe_prompt_agent_ssh() {
     esac
 }
 
+run_uninstall() {
+    local launcher_path="${HOME}/.local/bin/agy-c"
+    local confirm_ans="" wipe_ans="" wipe_data=0
+    local base_id="" found_main=0 c_name="" snap_img="" vol=""
+    local managed_containers=()
+
+    echo ""
+    echo "Будут удалены следующие компоненты ag-isolate:"
+    echo "  • Все управляемые контейнеры (включая ${CONTAINER_NAME})"
+    echo "  • Образ ${IMAGE_NAME} и временные снимки (localhost/ag-isolate-snap-*)"
+    echo "  • Тома Podman: agy-cache-data, agy-gemini-data, agy-config-data"
+    echo "  • Лаунчер: ${launcher_path}"
+    echo ""
+
+    if ! read -r -p "Продолжить удаление ag-isolate? [y/N] " confirm_ans; then
+        echo ""
+        echo "Удаление отменено."
+        return 0
+    fi
+    case "${confirm_ans:-N}" in
+        [Yy]*|[Дд]*) ;;
+        *)
+            echo "Удаление отменено."
+            return 0
+            ;;
+    esac
+
+    if read -r -p "Также удалить настройки (${CONFIG_DIR}: ag-bypass.json, settings.conf, SSH-ключ) и данные (${DATA_DIR}: .gemini, авторизация)? [y/N] " wipe_ans; then
+        case "${wipe_ans:-N}" in
+            [Yy]*|[Дд]*) wipe_data=1 ;;
+            *) wipe_data=0 ;;
+        esac
+    else
+        echo ""
+        wipe_data=0
+    fi
+
+    if command -v podman >/dev/null 2>&1; then
+        if ! check_no_active_session 1; then
+            echo "[!] Остановите активные сессии перед удалением ag-isolate." >&2
+            return 1
+        fi
+
+        base_id="$(podman image inspect --format '{{.Id}}' "$IMAGE_NAME" 2>/dev/null || true)"
+
+        while IFS= read -r c_name; do
+            [ -n "$c_name" ] || continue
+            managed_containers+=("$c_name")
+            [ "$c_name" = "$CONTAINER_NAME" ] && found_main=1
+        done < <(podman ps -a --filter "label=ag-isolate.managed=true" --format '{{.Names}}' 2>/dev/null || true)
+
+        if [ "$found_main" -eq 0 ] && podman container exists "$CONTAINER_NAME" 2>/dev/null; then
+            managed_containers+=("$CONTAINER_NAME")
+        fi
+
+        for c_name in "${managed_containers[@]+"${managed_containers[@]}"}"; do
+            remove_container_and_snapshot "$c_name" "$base_id"
+            echo "[✓] Удалён контейнер: ${c_name}"
+        done
+
+        while IFS= read -r snap_img; do
+            [ -n "$snap_img" ] || continue
+            if podman rmi -f "$snap_img" >/dev/null 2>&1; then
+                echo "[✓] Удалён снимок образа: ${snap_img}"
+            fi
+        done < <(podman images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep '^localhost/ag-isolate-snap-' || true)
+
+        if podman image exists "$IMAGE_NAME" 2>/dev/null; then
+            if podman rmi -f "$IMAGE_NAME" >/dev/null 2>&1; then
+                echo "[✓] Удалён образ: ${IMAGE_NAME}"
+            else
+                echo "[WARN] Не удалось удалить образ: ${IMAGE_NAME}" >&2
+            fi
+        fi
+
+        cleanup_dangling_isolate_images
+
+        for vol in agy-cache-data agy-gemini-data agy-config-data; do
+            if podman volume exists "$vol" 2>/dev/null; then
+                if podman volume rm "$vol" >/dev/null 2>&1 || podman volume rm -f "$vol" >/dev/null 2>&1; then
+                    echo "[✓] Удалён том: ${vol}"
+                else
+                    echo "[WARN] Не удалось удалить том: ${vol}" >&2
+                fi
+            fi
+        done
+    else
+        echo "[i] Podman не установлен — очистка контейнеров, образов и томов пропущена."
+    fi
+
+    if [ "$wipe_data" -eq 1 ]; then
+        if [ -n "$CONFIG_DIR" ] && [ "$CONFIG_DIR" != "/" ] && [ "$CONFIG_DIR" != "$HOME" ] && [ -e "$CONFIG_DIR" ]; then
+            rm -rf "$CONFIG_DIR"
+            echo "[✓] Удалён каталог настроек: ${CONFIG_DIR}"
+        fi
+        if [ -n "$DATA_DIR" ] && [ "$DATA_DIR" != "/" ] && [ "$DATA_DIR" != "$HOME" ] && [ -e "$DATA_DIR" ]; then
+            rm -rf "$DATA_DIR"
+            echo "[✓] Удалён каталог данных: ${DATA_DIR}"
+        fi
+    else
+        rm -rf "$LOCK_DIR" "${LOCK_DIR}.reclaim" 2>/dev/null || true
+        echo "[i] Настройки (${CONFIG_DIR}) и данные (${DATA_DIR}) сохранены."
+    fi
+
+    if [ -e "$launcher_path" ] || [ -L "$launcher_path" ]; then
+        rm -f "$launcher_path"
+        echo "[✓] Удалён лаунчер: ${launcher_path}"
+    fi
+
+    echo "[✓] Удаление ag-isolate завершено."
+}
+
 RESET_CONTAINER=0
 FORCE_UPDATE=0
 ACTION="run"
@@ -573,6 +694,10 @@ while [ "$#" -gt 0 ]; do
             ACTION="prune"
             shift
             ;;
+        --uninstall)
+            ACTION="uninstall"
+            shift
+            ;;
         --)
             shift
             break
@@ -590,6 +715,11 @@ done
 if [ "$ACTION" = "setup-ssh" ]; then
     run_ssh_setup
     exit 0
+fi
+
+if [ "$ACTION" = "uninstall" ]; then
+    run_uninstall
+    exit $?
 fi
 
 PORT_SPECS=()
@@ -674,6 +804,7 @@ case "$ACTION" in
                 skipped_running=$((skipped_running + 1))
             fi
         done <<< "$stopped"
+        cleanup_dangling_isolate_images
         if [ "$pruned" -eq 0 ] && [ "$skipped_running" -eq 0 ]; then
             if podman container exists "$CONTAINER_NAME" 2>/dev/null; then
                 echo "[i] Лишних остановленных контейнеров не найдено (основной контейнер ${CONTAINER_NAME} сохранён; для удаления: agy-c --remove)."
@@ -801,25 +932,26 @@ run_detached_container() {
 recreate_container_preserving_fs() {
     local c_image="$1" c_base_img="$2" base_id="$3"
     local snap_tag="localhost/ag-isolate-snap-${CONTAINER_NAME}:latest"
+    local next_tag="localhost/ag-isolate-snap-${CONTAINER_NAME}:next-$$"
     local backup_name="${CONTAINER_NAME}.bak.$$"
-    local layer_count="0" use_squash=0
-    local ancestors=() line
+    local ancestors=() line new_snap_id="" c_img_norm base_norm new_snap_norm
 
-    layer_count="$(podman image inspect --format '{{len .RootFS.Layers}}' "$c_image" 2>/dev/null || printf '0')"
-    if [[ "$layer_count" =~ ^[0-9]+$ ]] && [ "$layer_count" -ge 32 ]; then
-        use_squash=1
+    c_img_norm="$(normalize_img_id "$c_image")"
+    base_norm="$(normalize_img_id "$base_id")"
+    if [ -n "$c_img_norm" ] && [ "$c_img_norm" != "$base_norm" ]; then
         while IFS= read -r line; do
             [ -n "$line" ] && ancestors+=("$line")
         done < <(collect_ancestor_images "$c_image")
     fi
 
-    if [ "$use_squash" -eq 1 ]; then
-        if ! podman commit --squash --quiet "$CONTAINER_NAME" "$snap_tag" >/dev/null 2>&1; then
-            use_squash=0
-            podman commit --quiet "$CONTAINER_NAME" "$snap_tag" >/dev/null
-        fi
-    else
-        podman commit --quiet "$CONTAINER_NAME" "$snap_tag" >/dev/null
+    if ! podman commit --squash \
+        --change 'LABEL ag-isolate.image=true' \
+        --change 'LABEL ag-isolate.snapshot=true' \
+        --quiet "$CONTAINER_NAME" "$next_tag" >/dev/null 2>&1; then
+        podman commit \
+            --change 'LABEL ag-isolate.image=true' \
+            --change 'LABEL ag-isolate.snapshot=true' \
+            --quiet "$CONTAINER_NAME" "$next_tag" >/dev/null
     fi
 
     if podman container exists "$backup_name" 2>/dev/null; then
@@ -828,29 +960,35 @@ recreate_container_preserving_fs() {
     podman rename "$CONTAINER_NAME" "$backup_name" >/dev/null
     BACKUP_CONTAINER_NAME="$backup_name"
 
-    if run_detached_container "$snap_tag" "$c_base_img"; then
+    if run_detached_container "$next_tag" "$c_base_img"; then
         BACKUP_CONTAINER_NAME=""
-        podman untag "$snap_tag" >/dev/null 2>&1 || true
+        new_snap_id="$(podman image inspect --format '{{.Id}}' "$next_tag" 2>/dev/null || true)"
+        new_snap_norm="$(normalize_img_id "$new_snap_id")"
+        podman tag "$next_tag" "$snap_tag" >/dev/null 2>&1 || true
+        podman untag "$next_tag" >/dev/null 2>&1 || true
         podman rm -f "$backup_name" >/dev/null 2>&1 || true
-        if [ "$use_squash" -eq 1 ] && [ "${#ancestors[@]}" -gt 0 ]; then
-            cleanup_intermediate_images "$base_id" "$c_base_img" "${ancestors[@]}"
-        elif [ -n "$c_image" ] && [ "$(normalize_img_id "$c_image")" != "$(normalize_img_id "$base_id")" ] && [ "$(normalize_img_id "$c_image")" != "$(normalize_img_id "$c_base_img")" ]; then
+        if [ "${#ancestors[@]}" -gt 0 ]; then
+            cleanup_intermediate_images "$base_id" "$new_snap_id" "${ancestors[@]}"
+        fi
+        if [ -n "$c_img_norm" ] && [ "$c_img_norm" != "$base_norm" ] && [ "$c_img_norm" != "$new_snap_norm" ]; then
             podman rmi "$c_image" >/dev/null 2>&1 || true
         fi
+        cleanup_dangling_isolate_images
         return 0
     else
-        local snap_id
-        snap_id="$(podman image inspect --format '{{.Id}}' "$snap_tag" 2>/dev/null || true)"
+        local snap_id snap_norm
+        snap_id="$(podman image inspect --format '{{.Id}}' "$next_tag" 2>/dev/null || true)"
+        snap_norm="$(normalize_img_id "$snap_id")"
         podman rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
         podman rename "$backup_name" "$CONTAINER_NAME" >/dev/null 2>&1 || true
         BACKUP_CONTAINER_NAME=""
-        podman untag "$snap_tag" >/dev/null 2>&1 || true
-        if [ -n "$snap_id" ] \
-            && [ "$(normalize_img_id "$snap_id")" != "$(normalize_img_id "$c_image")" ] \
-            && [ "$(normalize_img_id "$snap_id")" != "$(normalize_img_id "$base_id")" ] \
-            && [ "$(normalize_img_id "$snap_id")" != "$(normalize_img_id "$c_base_img")" ]; then
+        podman untag "$next_tag" >/dev/null 2>&1 || true
+        if [ -n "$snap_norm" ] \
+            && [ "$snap_norm" != "$c_img_norm" ] \
+            && [ "$snap_norm" != "$base_norm" ]; then
             podman rmi "$snap_id" >/dev/null 2>&1 || true
         fi
+        cleanup_dangling_isolate_images
         return 1
     fi
 }

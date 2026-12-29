@@ -37,7 +37,7 @@ jobs:
 
       - name: Check shell scripts syntax
         run: |
-          bash -n install.sh entrypoint.sh src/agy-c src/container-config.sh src/git-pre-commit
+          bash -n install.sh uninstall.sh entrypoint.sh src/agy-c src/container-config.sh src/git-pre-commit
 
       - name: Run ag-bypass unit tests
         run: |
@@ -74,7 +74,7 @@ jobs:
       - name: Package release archive with ag-bypass submodule
         run: |
           mkdir -p dist staging
-          cp -a Dockerfile entrypoint.sh install.sh README.md CHANGELOG.md .gitmodules .gitignore .dockerignore staging/
+          cp -a Dockerfile entrypoint.sh install.sh uninstall.sh README.md CHANGELOG.md .gitmodules .gitignore .dockerignore staging/
           cp -a src staging/
           cp -a ag-bypass staging/
           rm -rf staging/ag-bypass/.git staging/ag-bypass/dist staging/ag-bypass/__pycache__ staging/ag-bypass/*/__pycache__

@@ -18,7 +18,7 @@ if [ ! -f "ag-bypass/ag" ] || [ ! -d "ag-bypass/core" ]; then
     EFFECTIVE_URL="$(curl -fsSLI --connect-timeout 5 --max-time 10 -o /dev/null -w '%{url_effective}' "$AG_REL_URL" 2>/dev/null || true)"
     AG_TAG="${EFFECTIVE_URL##*/}"
     if [[ ! "$AG_TAG" =~ ^v?[0-9]+(\.[0-9]+)+$ ]]; then
-        AG_TAG="v1.1.0"
+        AG_TAG="v1.1.1"
     fi
 
     TMP_AG="$(mktemp -d)"
@@ -82,8 +82,22 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     fi
 fi
 
-AG_BYPASS_VER="$(git -C ag-bypass describe --tags --exact-match 2>/dev/null || echo "v1.1.0")"
-podman build --build-arg "AG_BYPASS_VERSION=${AG_BYPASS_VER}" -t agy-box -f Dockerfile .
+cleanup_dangling_isolate_images() {
+    local img_id=""
+    while IFS= read -r img_id; do
+        [ -n "$img_id" ] || continue
+        podman rmi "$img_id" >/dev/null 2>&1 || true
+    done < <(podman images --filter "dangling=true" --filter "label=ag-isolate.image=true" --format '{{.ID}}' 2>/dev/null || true)
+}
+
+AG_BYPASS_VER="$(git -C ag-bypass describe --tags --exact-match 2>/dev/null || echo "v1.1.1")"
+OLD_BASE_ID="$(podman image inspect --format '{{.Id}}' agy-box 2>/dev/null || true)"
+podman build --rm --force-rm --label "ag-isolate.image=true" --build-arg "AG_BYPASS_VERSION=${AG_BYPASS_VER}" -t agy-box -f Dockerfile .
+NEW_BASE_ID="$(podman image inspect --format '{{.Id}}' agy-box 2>/dev/null || true)"
+if [ -n "$OLD_BASE_ID" ] && [ "${OLD_BASE_ID#sha256:}" != "${NEW_BASE_ID#sha256:}" ]; then
+    podman rmi "$OLD_BASE_ID" >/dev/null 2>&1 || true
+fi
+cleanup_dangling_isolate_images
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ag-isolate"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ag-isolate"
@@ -195,13 +209,12 @@ if [ -n "$EXISTING_CONTAINERS" ] && [ -t 0 ]; then
                         echo "[!] Контейнер ${cname} сейчас активен (${cstate}), пропущен."
                         continue
                     fi
-                    meta="$(podman container inspect --format '{{.Image}}|{{index .Config.Labels "ag-isolate.base_image"}}' "$cname" 2>/dev/null || printf '|')"
-                    IFS='|' read -r c_img c_base <<< "$meta"
+                    meta="$(podman container inspect --format '{{.Image}}' "$cname" 2>/dev/null || true)"
+                    c_img="$meta"
                     c_img_norm="${c_img#sha256:}"
-                    c_base_norm="${c_base#sha256:}"
                     ancestors="$(podman history --format '{{.ID}}' --no-trunc "$c_img" 2>/dev/null || true)"
                     podman rm -f "$cname" >/dev/null
-                    if [ -n "$c_img_norm" ] && [ "$c_img_norm" != "$NEW_BASE_NORM" ] && [ "$c_img_norm" != "$c_base_norm" ]; then
+                    if [ -n "$c_img_norm" ] && [ "$c_img_norm" != "$NEW_BASE_NORM" ]; then
                         while IFS= read -r anc; do
                             anc_norm="${anc#sha256:}"
                             [ -n "$anc_norm" ] || continue
@@ -209,9 +222,6 @@ if [ -n "$EXISTING_CONTAINERS" ] && [ -t 0 ]; then
                                 \<missing\>|missing) continue ;;
                             esac
                             if [ -n "$NEW_BASE_NORM" ] && [ "$anc_norm" = "$NEW_BASE_NORM" ]; then
-                                continue
-                            fi
-                            if [ -n "$c_base_norm" ] && [ "$anc_norm" = "$c_base_norm" ]; then
                                 continue
                             fi
                             podman rmi "$anc" >/dev/null 2>&1 || true
@@ -232,3 +242,5 @@ for vname in "${MIGRATED_VOLS[@]+"${MIGRATED_VOLS[@]}"}"; do
         echo "[✓] Старый том ${vname} удалён."
     fi
 done
+
+cleanup_dangling_isolate_images
